@@ -1,4 +1,5 @@
 import type { Env } from './db';
+import { allAdminEmails } from './auth';
 
 /**
  * Sends one email. Order: SendFox transactional if SENDFOX_API_KEY is set; else Resend if
@@ -34,4 +35,5 @@ export async function sendMail(env: Env, to: string | string[], subject: string,
   return { ok: true, logged: true };
 }
 
-export const adminEmails = (env: Env) => env.ADMIN_EMAILS.split(',').map((s) => s.trim()).filter(Boolean);
+/** Admin notification recipients: ADMIN_EMAILS plus admins added in Settings. */
+export const adminEmails = (env: Env) => allAdminEmails(env);

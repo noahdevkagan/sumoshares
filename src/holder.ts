@@ -4,6 +4,7 @@ import { all, one, run, audit, loadLedger, currentValuation, setting } from './d
 import { optionBalance, optionDeadline, shareOutstanding, vestingCurve, buildCapTable, today, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, type Security } from './logic';
 import { sendMail, adminEmails } from './mail';
 import { createCheckout } from './stripe';
+import { loadGrant, grantSections, grantHeader, planDocs, planDocsList, isPlanDoc } from './grant';
 
 export const holder = newApp();
 
@@ -33,6 +34,7 @@ holder.get('/me', async (c) => {
   const valExpired = !val || (val.expires_on && val.expires_on < today());
   const docs = await all(c.env.DB, `SELECT * FROM documents WHERE (owner_type='stakeholder' AND owner_id=?) OR (owner_type='security' AND owner_id IN (SELECT id FROM securities WHERE stakeholder_id=?)) OR (owner_type='exercise' AND owner_id IN (SELECT id FROM exercise_requests WHERE stakeholder_id=?)) ORDER BY uploaded_at DESC`, id, id, id);
   const open = await all(c.env.DB, `SELECT * FROM exercise_requests WHERE stakeholder_id=? AND status IN ('requested','paid') ORDER BY id DESC`, id);
+  const pdocs = await planDocs(c.env.DB);
   const shares = mine.filter((s) => s.kind === 'share');
   const options = mine.filter((s) => s.kind === 'option');
   const asParam = c.get('session')!.isAdmin && c.req.query('as') ? `?as=${id}` : '';
@@ -49,10 +51,10 @@ holder.get('/me', async (c) => {
     const vestEnd = curve.length ? curve[curve.length - 1].date : null;
     return html`<div class="card" style="margin-bottom:12px">
       <div class="row" style="justify-content:space-between">
-        <div><strong>${s.option_type || 'Option'} grant ${s.label}</strong> <span class="muted">· granted ${fmtDate(s.issue_date)}</span></div>
-        ${canExercise
+        <div><strong><a href="/me/grants/${s.id}${asParam}" style="color:inherit">${s.option_type || 'Option'} grant ${s.label}</a></strong> <span class="muted">· granted ${fmtDate(s.issue_date)}</span></div>
+        <div class="row"><a class="btn" href="/me/grants/${s.id}${asParam}">Grant details</a>${canExercise
           ? html`<a class="btn primary" href="/me/exercise/${s.id}${asParam}">Exercise options</a>`
-          : html`<button class="btn" disabled title="${expired ? 'Expired' : valExpired ? 'Exercises paused until a new 409A is recorded' : 'Nothing vested to exercise'}">Exercise options</button>`}
+          : html`<button class="btn" disabled title="${expired ? 'Expired' : valExpired ? 'Exercises paused until a new 409A is recorded' : 'Nothing vested to exercise'}">Exercise options</button>`}</div>
       </div>
       <div class="grid" style="margin-top:12px">
         <div class="stat"><div class="label">Granted</div><div class="value">${fmtInt(b.granted)}</div></div>
@@ -83,7 +85,8 @@ holder.get('/me', async (c) => {
     ${shares.length ? html`<h2>Share certificates</h2><div class="scroll"><table><thead><tr><th>Certificate</th><th class="num">Shares</th><th>Class</th><th>Issued</th><th class="num">Price paid</th><th>Status</th><th></th></tr></thead><tbody>
       ${shares.map((s) => { const out = shareOutstanding(s, L.txs) > 0; const cls = L.classes.find((k) => k.id === s.class_id); return html`<tr><td>${s.label}</td><td class="num">${fmtInt(s.quantity)}</td><td>${cls?.name}</td><td>${fmtDate(s.issue_date)}</td><td class="num">${fmtUsd(s.price)}</td><td>${out ? html`<span class="pill good">Outstanding</span>` : html`<span class="pill">${s.status}</span>`}</td><td><a href="/certificate/${s.id}">View</a></td></tr>`; })}
     </tbody></table></div>` : ''}
-    <h2>Documents</h2>
+    ${options.length || pdocs.length ? html`<h2>Plan documents</h2>${planDocsList(pdocs)}` : ''}
+    <h2>Your documents</h2>
     ${docs.length ? html`<div class="card">${docs.map((d: any) => html`<div class="row" style="justify-content:space-between;padding:4px 0"><span>${d.kind || 'Document'} · ${d.filename}</span><a href="/doc/${d.id}">Download</a></div>`)}</div>` : html`<p class="muted">No documents yet.</p>`}
     <h2>Profile</h2>
     <form class="stack card" method="post" action="/me/profile${asParam}"><label>Email<input name="email" type="email" value="${me.email || ''}" required></label><label>Mailing address<textarea name="address" rows="2">${me.address || ''}</textarea></label><div><button class="btn">Save</button></div></form>`;
@@ -98,8 +101,19 @@ holder.post('/me/profile', async (c) => {
   const after = { email: str(f.email).toLowerCase(), address: str(f.address) };
   await run(c.env.DB, 'UPDATE stakeholders SET email=?, address=? WHERE id=?', after.email, after.address, id);
   await audit(c.env.DB, c.get('session')!.email, 'update_profile', 'stakeholder', id, before, after, ip(c));
-  await sendMail(c.env, adminEmails(c.env), `Holder profile updated: ${after.email}`, `Stakeholder #${id} changed their profile.\nBefore: ${JSON.stringify(before)}\nAfter: ${JSON.stringify(after)}`);
+  await sendMail(c.env, await adminEmails(c.env), `Holder profile updated: ${after.email}`, `Stakeholder #${id} changed their profile.\nBefore: ${JSON.stringify(before)}\nAfter: ${JSON.stringify(after)}`);
   return c.redirect('/me' + (c.req.query('as') ? `?as=${id}` : ''));
+});
+
+holder.get('/me/grants/:id', async (c) => {
+  const r = requireLogin(c); if (r) return r;
+  const sess = c.get('session')!;
+  const d = await loadGrant(c.env.DB, int(c.req.param('id')));
+  if (!d || (!sess.isAdmin && d.s.stakeholder_id !== sess.stakeholderId)) return c.notFound();
+  const asParam = sess.isAdmin && d.s.stakeholder_id !== sess.stakeholderId ? `?as=${d.s.stakeholder_id}` : '';
+  const extra = sess.isAdmin ? html`<a class="btn sm" href="/admin/securities/${d.s.id}">Admin view</a>` : '';
+  const body = html`${grantHeader(d, { href: `/me${asParam}`, label: 'My equity' }, extra)}${grantSections(d)}`;
+  return page(c, `Option grant ${d.s.label}`, body, '/me', false);
 });
 
 async function loadOption(c: C, secId: number) {
@@ -171,7 +185,7 @@ holder.post('/me/exercise/:id', async (c) => {
   await audit(c.env.DB, c.get('session')!.email, 'exercise_requested', 'exercise_request', req.id, null, req, ip(c));
   const wire = await setting(c.env.DB, 'wire_instructions', '(wire instructions not set)');
   if (x.me.email) await sendMail(c.env, x.me.email, `Your exercise request ${ref}`, `You requested to exercise ${fmtInt(qty)} ${x.s.option_type} options (grant ${x.s.label}) at ${fmtUsd(x.s.exercise_price)}.\nTotal due: ${fmtUsd(cost)}\n\nWire instructions (include reference ${ref}):\n${wire}\n\nTrack it: ${c.env.APP_URL}/me/requests/${ref}`);
-  await sendMail(c.env, adminEmails(c.env), `New exercise request ${ref}: ${x.me.name}, ${fmtUsd(cost)}`, `${x.me.name} requested ${fmtInt(qty)} ${x.s.option_type} options from ${x.s.label}. Total ${fmtUsd(cost)}. FMV ${fmtUsd(val.fmv)}.\n${c.env.APP_URL}/admin/exercises`);
+  await sendMail(c.env, await adminEmails(c.env), `New exercise request ${ref}: ${x.me.name}, ${fmtUsd(cost)}`, `${x.me.name} requested ${fmtInt(qty)} ${x.s.option_type} options from ${x.s.label}. Total ${fmtUsd(cost)}. FMV ${fmtUsd(val.fmv)}.\n${c.env.APP_URL}/admin/exercises`);
   return c.redirect(`/me/requests/${ref}`);
 });
 
@@ -222,11 +236,12 @@ holder.get('/doc/:id', async (c) => {
   const s = c.get('session')!;
   const d = await one<any>(c.env.DB, 'SELECT * FROM documents WHERE id=?', int(c.req.param('id')));
   if (!d) return c.notFound();
-  if (!s.isAdmin) {
+  // Holders can open their own docs and the company's plan documents; never other holders' docs or 409A reports.
+  if (!s.isAdmin && !isPlanDoc(d)) {
     const owner = d.owner_type === 'stakeholder' ? d.owner_id
       : d.owner_type === 'security' ? (await one<any>(c.env.DB, 'SELECT stakeholder_id FROM securities WHERE id=?', d.owner_id))?.stakeholder_id
       : d.owner_type === 'exercise' ? (await one<any>(c.env.DB, 'SELECT stakeholder_id FROM exercise_requests WHERE id=?', d.owner_id))?.stakeholder_id : null;
-    if (owner !== s.stakeholderId) return c.notFound();
+    if (owner == null || owner !== s.stakeholderId) return c.notFound();
   }
   const obj = await c.env.DOCS.get(d.r2_key);
   if (!obj) return c.text('File missing from storage', 404);

@@ -121,8 +121,8 @@ reports.get('/admin/reports/ocf.json', async (c) => {
 });
 
 reports.get('/admin/reports/backup.json', async (c) => {
-  const tables = ['settings', 'stakeholders', 'stock_classes', 'plans', 'securities', 'transactions', 'exercise_requests', 'valuations', 'documents', 'audit_log'];
+  const tables = ['settings', 'stakeholders', 'stock_classes', 'plans', 'securities', 'transactions', 'exercise_requests', 'valuations', 'documents', 'admins', 'audit_log'];
   const out: Record<string, unknown[]> = {};
-  for (const t of tables) out[t] = await all(c.env.DB, `SELECT * FROM ${t}`);
+  for (const t of tables) out[t] = await all(c.env.DB, `SELECT * FROM ${t}`).catch(() => []);
   return send(c, `backup-${today()}.json`, JSON.stringify(out, null, 2), 'application/json');
 });

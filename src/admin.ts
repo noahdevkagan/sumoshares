@@ -1,9 +1,10 @@
 import { html } from './views';
 import { newApp, page, requireAdmin, ip, actor, int, num, str, dateOk, type C } from './app';
 import { all, one, run, audit, loadLedger, currentValuation, setting, nextLabel } from './db';
-import { buildCapTable, optionBalance, optionDeadline, shareOutstanding, vestedAsOf, today, addDays, addMonths, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, type Security } from './logic';
+import { buildCapTable, optionBalance, optionDeadline, shareOutstanding, today, addDays, addMonths, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, PTE_REASONS, PTE_DEFAULTS, pteColumn, isPteReason, pteLabel, postTerminationDeadline, type Security, type PteReason } from './logic';
 import { sendMail } from './mail';
-import { createLoginToken } from './auth';
+import { createLoginToken, envAdminEmails, dbAdminEmails } from './auth';
+import { loadGrant, grantSections, grantHeader, planDocsList, planDocs, PLAN_DOC_KINDS } from './grant';
 import { statusPill } from './holder';
 
 export const admin = newApp();
@@ -68,10 +69,11 @@ admin.get('/admin/holders', async (c) => {
   if (f === 'employees') rows = rows.filter((r) => /^employee|founder/i.test(r.holder.relationship || ''));
   if (f === 'ex') rows = rows.filter((r) => /^ex-/i.test(r.holder.relationship || ''));
   if (f === 'investors') rows = rows.filter((r) => /investor/i.test(r.holder.relationship || ''));
+  if (f === 'advisors') rows = rows.filter((r) => /^advisor/i.test(r.holder.relationship || ''));
   if (f === 'deadline') rows = rows.filter((r) => r.deadline && daysUntil(r.deadline) >= 0 && daysUntil(r.deadline) <= 90);
   const chip = (k: string, l: string) => html`<a class="chip ${f === k ? 'on' : ''}" href="/admin/holders?f=${k}">${l}</a>`;
   const body = html`<div class="row" style="justify-content:space-between"><h1>Holders</h1><div class="row"><a class="btn sm" href="/admin/reports/holders.csv">Export CSV</a><a class="btn sm primary" href="/admin/holders/new">Add holder</a></div></div>
-  <div class="chips">${chip('equity', `With equity (${cap.byHolder.length})`)}${chip('employees', 'Employees')}${chip('ex', 'Ex-employees')}${chip('investors', 'Investors')}${chip('deadline', 'Deadline in 90 days')}${chip('all', `Everyone (${L.holders.length})`)}
+  <div class="chips">${chip('equity', `With equity (${cap.byHolder.length})`)}${chip('employees', 'Employees')}${chip('ex', 'Ex-employees')}${chip('investors', 'Investors')}${chip('advisors', 'Advisors')}${chip('deadline', 'Deadline in 90 days')}${chip('all', `Everyone (${L.holders.length})`)}
   <input id="q" placeholder="Search" style="margin-left:auto;min-width:220px"></div>
   ${holdersTable(rows, f === 'all' ? L.holders : undefined)}<p class="small muted">Click any column to sort.</p>`;
   return page(c, 'Holders', body, '/admin/holders');
@@ -88,7 +90,8 @@ admin.post('/admin/holders/new', async (c) => {
 });
 
 function holderForm(action: string, h: any) {
-  const rels = ['Employee', 'Ex-Employee', 'Consultant', 'Ex-Consultant', 'Investor', 'Advisor', 'Founder'];
+  const rels = ['Employee', 'Ex-Employee', 'Consultant', 'Ex-Consultant', 'Investor', 'Advisor', 'Ex-Advisor', 'Founder'];
+  if (h.relationship && !rels.includes(h.relationship)) rels.push(h.relationship); // keep imported values instead of silently changing them on save
   return html`<form class="stack card" method="post" action="${action}"><label>Name<input name="name" value="${h.name || ''}" required></label><label>Email<input name="email" type="email" value="${h.email || ''}"></label>
   <label>Relationship<select name="relationship">${rels.map((r) => html`<option ${h.relationship === r ? 'selected' : ''}>${r}</option>`)}</select></label><label>Mailing address<textarea name="address" rows="2">${h.address || ''}</textarea></label><div><button class="btn primary">Save</button></div></form>`;
 }
@@ -104,6 +107,8 @@ admin.get('/admin/holders/:id', async (c) => {
   const reqs = await all<any>(c.env.DB, 'SELECT * FROM exercise_requests WHERE stakeholder_id=? ORDER BY id DESC', id);
   const unvested = secs.filter((s) => s.kind === 'option').reduce((a, s) => a + optionBalance(s, L.txs, today(), h.termination_date).unvested, 0);
   const sent = c.req.query('invited');
+  const plan1 = L.plans[0];
+  const ptePlanSummary = (k: PteReason) => { const m = plan1?.[pteColumn(k)] ?? PTE_DEFAULTS[k]; return `${m} month${m === 1 ? '' : 's'}`; };
   const body = html`<p><a href="/admin/holders">← Holders</a></p>
   ${sent ? html`<div class="banner info">Login link sent to ${h.email}.${sent !== '1' ? html` <span class="small">Dev link: <a href="${sent}">${sent}</a></span>` : ''}</div>` : ''}
   <div class="row" style="justify-content:space-between"><h1>${h.name}</h1><div class="row"><a class="btn sm" href="/me?as=${id}">View as holder</a>
@@ -115,10 +120,14 @@ admin.get('/admin/holders/:id', async (c) => {
   <div class="grid" style="margin-top:24px;align-items:start">
     <div><h2>Details</h2>${holderForm(`/admin/holders/${id}`, h)}</div>
     <div><h2>Termination</h2><form class="stack card" method="post" action="/admin/holders/${id}/terminate">
-      ${h.termination_date ? html`<p>Terminated ${fmtDate(h.termination_date)}.</p>` : html`<p class="small muted">Stops vesting, forfeits unvested options (${fmtInt(unvested)} today), and sets the exercise deadline for vested options.</p>`}
+      ${h.termination_date ? html`<p>Terminated ${fmtDate(h.termination_date)}${h.termination_reason ? ` (${pteLabel(h.termination_reason).toLowerCase()})` : ''}.</p>` : html`<p class="small muted">Stops vesting, forfeits unvested options (${fmtInt(unvested)} today), and sets the exercise deadline for vested options from each grant's post-termination period for the reason below.</p>`}
       <label>Termination date<input type="date" name="date" value="${h.termination_date || today()}" required></label>
-      <label>Post-termination exercise window (days)<input type="number" name="days" value="90" min="0"></label>
-      <div><button class="btn danger">${h.termination_date ? 'Update termination' : 'Record termination'}</button></div></form></div>
+      <label>Reason<select name="reason">${PTE_REASONS.map(([k, l]) => html`<option value="${k}" ${(h.termination_reason || 'voluntary') === k ? 'selected' : ''}>${l} (${ptePlanSummary(k)})</option>`)}</select></label>
+      <label>Custom exercise window in days (optional, overrides the plan)<input type="number" name="days" min="0" placeholder="Leave blank to use the plan"></label>
+      <div><button class="btn danger">${h.termination_date ? 'Update termination' : 'Record termination'}</button></div></form>
+    ${!h.termination_date && h.relationship !== 'Advisor' ? html`<h2>Advisor</h2><form class="card stack" method="post" action="/admin/holders/${id}/advisor">
+      <p class="small muted" style="margin:0">For a teammate who leaves but stays on as an advisor. Sets the relationship to Advisor and keeps every grant vesting. No termination date, no forfeiture, no exercise deadline.</p>
+      <div><button class="btn">Convert to advisor</button></div></form>` : ''}</div>
   </div>`;
   return page(c, h.name, body, '/admin/holders');
 });
@@ -146,13 +155,16 @@ admin.post('/admin/holders/:id/invite', async (c) => {
 admin.post('/admin/holders/:id/terminate', async (c) => {
   const id = int(c.req.param('id'));
   const f = await c.req.parseBody();
-  const date = str(f.date); const days = int(f.days);
-  if (!dateOk(date) || !(days >= 0)) return c.text('Bad date or window', 400);
+  const date = str(f.date); const reason = str(f.reason) || 'voluntary';
+  const customDays = str(f.days) === '' ? null : int(f.days);
+  if (!dateOk(date) || !isPteReason(reason) || (customDays !== null && !(customDays >= 0))) return c.text('Bad date, reason or window', 400);
   const L = await loadLedger(c.env.DB);
-  const h = L.holders.find((x) => x.id === id)!;
-  const before = { termination_date: h.termination_date };
-  await run(c.env.DB, 'UPDATE stakeholders SET termination_date=?, relationship=CASE WHEN relationship LIKE \'Ex-%\' THEN relationship WHEN relationship IN (\'Employee\',\'Consultant\') THEN \'Ex-\' || relationship ELSE relationship END WHERE id=?', date, id);
-  const deadline = addDays(date, days);
+  const h = L.holders.find((x) => x.id === id);
+  if (!h) return c.notFound();
+  const before = { termination_date: h.termination_date, termination_reason: h.termination_reason ?? null, relationship: h.relationship };
+  await run(c.env.DB, 'UPDATE stakeholders SET termination_date=?, termination_reason=?, relationship=CASE WHEN relationship LIKE \'Ex-%\' THEN relationship WHEN relationship IN (\'Employee\',\'Consultant\',\'Advisor\') THEN \'Ex-\' || relationship ELSE relationship END WHERE id=?', date, reason, id);
+  const deadlineFor = (s: Security) => customDays !== null ? addDays(date, customDays) : postTerminationDeadline(s, L.plans.find((p) => p.id === s.plan_id), date, reason);
+  const deadlines: Record<string, string> = {};
   const done: any[] = [];
   for (const s of L.secs.filter((s) => s.stakeholder_id === id && s.kind === 'option')) {
     const already = L.txs.filter((t) => t.security_id === s.id && t.type === 'forfeit' && t.note === 'termination').reduce((a, t) => a + t.quantity, 0);
@@ -162,9 +174,20 @@ admin.post('/admin/holders/:id/terminate', async (c) => {
       await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, effective_date, note, actor) VALUES (?, 'forfeit', ?, ?, 'termination', ?)`, s.id, toForfeit, date, actor(c));
       done.push({ label: s.label, forfeited: toForfeit });
     }
-    if (b.exercisable > 0) await run(c.env.DB, 'UPDATE securities SET exercise_deadline=? WHERE id=?', deadline, s.id);
+    if (b.exercisable > 0) { const dl = deadlineFor(s); deadlines[s.label] = dl; await run(c.env.DB, 'UPDATE securities SET exercise_deadline=? WHERE id=?', dl, s.id); }
   }
-  await audit(c.env.DB, actor(c), 'terminate', 'stakeholder', id, before, { termination_date: date, deadline, forfeits: done }, ip(c));
+  await audit(c.env.DB, actor(c), 'terminate', 'stakeholder', id, before, { termination_date: date, termination_reason: reason, custom_days: customDays, deadlines, forfeits: done }, ip(c));
+  return c.redirect(`/admin/holders/${id}`);
+});
+
+// Teammate leaves but stays on as an advisor: keeps vesting, no termination.
+admin.post('/admin/holders/:id/advisor', async (c) => {
+  const id = int(c.req.param('id'));
+  const h = await one<any>(c.env.DB, 'SELECT * FROM stakeholders WHERE id=?', id);
+  if (!h) return c.notFound();
+  if (h.termination_date) return c.text('This holder already has a termination recorded, so unvested options were forfeited. Converting now would not restore them; fix the termination first.', 400);
+  await run(c.env.DB, `UPDATE stakeholders SET relationship='Advisor' WHERE id=?`, id);
+  await audit(c.env.DB, actor(c), 'convert_to_advisor', 'stakeholder', id, { relationship: h.relationship, termination_date: h.termination_date }, { relationship: 'Advisor', termination_date: null }, ip(c));
   return c.redirect(`/admin/holders/${id}`);
 });
 
@@ -236,7 +259,8 @@ admin.post('/admin/securities/new', async (c) => {
     if (qty > pool.available) return c.text(`Only ${pool.available} options available in ${plan.name}`, 400);
     label = await nextLabel(c.env.DB, 'ES');
     r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, plan_id, quantity, issue_date, option_type, exercise_price, expiration_date, vest_months, cliff_months, vest_start, notes) VALUES (?, 'option', ?,?,?,?,?,?,?,?,?,?,?)`,
-      label, int(f.stakeholder_id), plan.id, qty, date, str(f.option_type), ep, addMonths(date, 120), int(f.vest_months) || null, int(f.cliff_months) || 0, str(f.vest_start) || date, [str(f.notes), f.board_date ? `Board approved ${f.board_date}` : ''].filter(Boolean).join('; '));
+      label, int(f.stakeholder_id), plan.id, qty, date, str(f.option_type), ep, addMonths(date, 120), int(f.vest_months) || null, int(f.cliff_months) || 0, str(f.vest_start) || date, str(f.notes));
+    if (dateOk(str(f.board_date))) await run(c.env.DB, 'UPDATE securities SET board_approval_date=? WHERE id=?', str(f.board_date), r.meta.last_row_id);
   }
   const id = r.meta.last_row_id;
   await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, price, effective_date, actor) VALUES (?, 'issue', ?, ?, ?, ?)`, id, qty, kind === 'share' ? num(f.price) : num(f.exercise_price), date, actor(c));
@@ -256,6 +280,31 @@ admin.get('/admin/securities/:id', async (c) => {
   const b = s.kind === 'option' ? optionBalance(s, L.txs, today(), h.termination_date) : null;
   const out = s.kind === 'share' ? shareOutstanding(s, L.txs) : b!.outstanding;
   const holders = L.holders;
+  const g = s.kind === 'option' ? await loadGrant(c.env.DB, id) : null;
+  const optionActions = html`<form class="stack" method="post" action="/admin/securities/${id}/action"><label>Action<select name="type"><option value="forfeit">Forfeit</option><option value="expire">Expire</option><option value="cancel">Cancel</option></select></label>
+      <label>Options<input name="quantity" type="number" min="1" max="${out}" value="${out}"></label><label>Effective date<input type="date" name="date" value="${today()}" required></label><label>Note<input name="note"></label><div><button class="btn danger">Record</button></div></form>`;
+  const history = html`<h2>History</h2><div class="scroll"><table><thead><tr><th>Date</th><th>Type</th><th class="num">Quantity</th><th class="num">Price</th><th class="num">FMV</th><th>Result</th><th>Note</th><th>By</th></tr></thead><tbody>
+  ${txs.length ? txs.map((t) => { const res = L.secs.find((x) => x.id === t.resulting_security_id); return html`<tr><td>${fmtDate(t.effective_date)}</td><td>${t.security_id === id ? t.type : `${t.type} (source)`}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td>${res && res.id !== id ? html`<a href="/admin/securities/${res.id}">${res.label}</a>` : ''}</td><td>${t.note || ''}</td><td class="small">${t.actor || ''}</td></tr>`; }) : html`<tr><td colspan="8" class="muted">No transactions (imported as-is).</td></tr>`}</tbody></table></div>`;
+  const upload = html`<form class="row card noprint" method="post" enctype="multipart/form-data" action="/admin/upload?owner_type=security&owner_id=${id}&back=/admin/securities/${id}" style="margin-top:8px"><select name="kind"><option>Grant agreement</option><option>Stock purchase agreement</option><option>Certificate</option><option>Board consent</option><option>83(b) election</option><option>Other</option></select><input type="file" name="file" required><button class="btn sm">Upload grant document</button></form>`;
+  if (g) {
+    const pl = g.plan;
+    const body = html`${grantHeader(g, { href: `/admin/holders/${h.id}`, label: h.name }, html`<a class="btn sm" href="/me/grants/${id}">Holder view</a>`)}
+    <div class="grid noprint" style="align-items:start">
+      <div class="card"><h2 style="margin-top:0">Actions</h2>${out <= 0 ? html`<p class="muted">Nothing outstanding.</p>` : optionActions}</div>
+      <div class="card"><h2 style="margin-top:0">Approvals and exercise periods</h2>
+      <form class="stack" method="post" action="/admin/securities/${id}/details">
+        <label>Board approval date<input type="date" name="board_approval_date" value="${s.board_approval_date || ''}"></label>
+        <label>Signed for the company by<input name="approved_by" value="${s.approved_by || ''}" placeholder="e.g. Noah Kagan, CEO"></label>
+        <label>Accepted by holder on<input type="date" name="accepted_at" value="${(s.accepted_at || '').slice(0, 10)}"></label>
+        <div class="small muted">Post-termination exercise periods in months. Leave blank to use the plan (${pl?.name || 'default'}).</div>
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">${PTE_REASONS.map(([k, l]) => html`<label>${l}<input type="number" min="0" name="${pteColumn(k)}" value="${s[pteColumn(k)] ?? ''}" placeholder="${pl?.[pteColumn(k)] ?? PTE_DEFAULTS[k]}"></label>`)}</div>
+        <label>Notes<textarea name="notes" rows="2">${s.notes || ''}</textarea></label>
+        <div><button class="btn primary">Save</button></div></form></div>
+    </div>
+    ${grantSections(g, { admin: true })}
+    <div class="noprint">${upload}${history}</div>`;
+    return page(c, s.label, body, '/admin/securities');
+  }
   const body = html`<p><a href="/admin/holders/${h.id}">← ${h.name}</a></p><h1>${s.label} · ${s.kind === 'share' ? cls?.name : `${s.option_type} option grant`}</h1>
   <div class="grid">
     <div class="card"><dl class="kv"><dt>Holder</dt><dd><a href="/admin/holders/${h.id}">${h.name}</a></dd><dt>${s.kind === 'share' ? 'Shares' : 'Granted'}</dt><dd>${fmtInt(s.quantity)}</dd><dt>Outstanding</dt><dd>${fmtInt(out)}</dd>
@@ -271,14 +320,34 @@ admin.get('/admin/securities/:id', async (c) => {
       <label>Transfer to (transfer only)<select name="to"><option value="">-</option>${holders.filter((x) => x.id !== h.id).map((x) => html`<option value="${x.id}">${x.name}</option>`)}</select></label>
       <label>Shares (transfer: partial allowed)<input name="quantity" type="number" value="${s.quantity}" max="${s.quantity}" min="1"></label>
       <label>Note<input name="note"></label><div><button class="btn danger">Record</button></div></form>`
-    : html`<form class="stack" method="post" action="/admin/securities/${id}/action"><label>Action<select name="type"><option value="forfeit">Forfeit</option><option value="expire">Expire</option><option value="cancel">Cancel</option></select></label>
-      <label>Options<input name="quantity" type="number" min="1" max="${out}" value="${out}"></label><label>Effective date<input type="date" name="date" value="${today()}" required></label><label>Note<input name="note"></label><div><button class="btn danger">Record</button></div></form>`}
+    : optionActions}
     </div></div>
-  <h2>History</h2><div class="scroll"><table><thead><tr><th>Date</th><th>Type</th><th class="num">Quantity</th><th class="num">Price</th><th class="num">FMV</th><th>Result</th><th>Note</th><th>By</th></tr></thead><tbody>
-  ${txs.length ? txs.map((t) => { const res = L.secs.find((x) => x.id === t.resulting_security_id); return html`<tr><td>${fmtDate(t.effective_date)}</td><td>${t.security_id === id ? t.type : `${t.type} (source)`}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td>${res && res.id !== id ? html`<a href="/admin/securities/${res.id}">${res.label}</a>` : ''}</td><td>${t.note || ''}</td><td class="small">${t.actor || ''}</td></tr>`; }) : html`<tr><td colspan="8" class="muted">No transactions (imported as-is).</td></tr>`}</tbody></table></div>
+  ${history}
   <h2>Documents</h2>${docs.map((d) => html`<div class="row" style="justify-content:space-between"><span>${d.kind} · ${d.filename}</span><a href="/doc/${d.id}">Download</a></div>`)}
-  <form class="row card" method="post" enctype="multipart/form-data" action="/admin/upload?owner_type=security&owner_id=${id}&back=/admin/securities/${id}" style="margin-top:8px"><select name="kind"><option>Grant agreement</option><option>Stock purchase agreement</option><option>Certificate</option><option>Board consent</option><option>83(b) election</option><option>Other</option></select><input type="file" name="file" required><button class="btn sm">Upload</button></form>`;
+  ${upload}`;
   return page(c, s.label, body, '/admin/securities');
+});
+
+admin.post('/admin/securities/:id/details', async (c) => {
+  const id = int(c.req.param('id'));
+  const s = await one<Security>(c.env.DB, `SELECT * FROM securities WHERE id=? AND kind='option'`, id);
+  if (!s) return c.notFound();
+  const f = await c.req.parseBody();
+  const optDate = (v: unknown) => { const x = str(v); if (x && !dateOk(x)) throw new Error('Dates must be YYYY-MM-DD'); return x || null; };
+  const optMonths = (v: unknown) => { const x = str(v); if (x === '') return null; const n = int(x); if (!(n >= 0 && n <= 600)) throw new Error('Months must be a whole number from 0 to 600'); return n; };
+  let after: Record<string, unknown>;
+  try {
+    after = { board_approval_date: optDate(f.board_approval_date), approved_by: str(f.approved_by) || null, accepted_at: optDate(f.accepted_at), notes: str(f.notes) || null };
+    for (const [k] of PTE_REASONS) after[pteColumn(k)] = optMonths(f[pteColumn(k)]);
+  } catch (e) { return c.text((e as Error).message, 400); }
+  const cols = Object.keys(after);
+  const before = Object.fromEntries(cols.map((k) => [k, (s as any)[k] ?? null]));
+  const changed = cols.filter((k) => before[k] !== after[k]);
+  if (changed.length) {
+    await run(c.env.DB, `UPDATE securities SET ${changed.map((k) => `${k}=?`).join(', ')} WHERE id=?`, ...changed.map((k) => after[k]), id);
+    await audit(c.env.DB, actor(c), 'update_grant_details', 'security', id, Object.fromEntries(changed.map((k) => [k, before[k]])), Object.fromEntries(changed.map((k) => [k, after[k]])), ip(c));
+  }
+  return c.redirect(`/admin/securities/${id}`);
 });
 
 admin.post('/admin/securities/:id/action', async (c) => {
@@ -322,7 +391,8 @@ admin.post('/admin/securities/:id/action', async (c) => {
 });
 
 admin.post('/admin/upload', async (c) => {
-  const ownerType = c.req.query('owner_type')!; const ownerId = int(c.req.query('owner_id'));
+  const ownerType = c.req.query('owner_type') || ''; const ownerId = int(c.req.query('owner_id'));
+  if (!['company', 'plan', 'stakeholder', 'security', 'exercise', 'valuation'].includes(ownerType)) return c.text('Bad owner type', 400);
   const back = c.req.query('back') || '/admin';
   const f = await c.req.parseBody();
   const file = f.file as File;
@@ -447,7 +517,76 @@ admin.get('/admin/settings', async (c) => {
   return page(c, 'Settings', html`<h1>Settings</h1><form class="stack card" method="post" action="/admin/settings" style="max-width:720px">
   ${SETTINGS.map(([k, l, t]) => t === 'textarea' ? html`<label>${l}<textarea name="${k}" rows="5">${vals[k] || ''}</textarea></label>` : html`<label>${l}<input name="${k}" value="${vals[k] || ''}"></label>`)}
   <div><button class="btn primary">Save</button></div></form>
-  <h2>Integrations</h2><div class="card small"><p>Email: ${c.env.RESEND_API_KEY ? 'Resend connected' : 'not connected (emails are logged only)'} · Pay online: ${c.env.STRIPE_SECRET_KEY ? 'Stripe connected' : 'off (wire only)'} · Admins: ${c.env.ADMIN_EMAILS}</p></div>`, '/admin/settings');
+  ${await adminsSection(c)}
+  ${await plansSection(c)}
+  <h2>Integrations</h2><div class="card small"><p>Email: ${c.env.SENDFOX_API_KEY ? 'SendFox connected' : c.env.RESEND_API_KEY ? 'Resend connected' : 'not connected (emails are logged only)'} · Pay online: ${c.env.STRIPE_SECRET_KEY ? 'Stripe connected' : 'off (wire only)'}</p></div>`, '/admin/settings');
+});
+
+// ---------- Admins (env ADMIN_EMAILS + admins table) ----------
+async function adminsSection(c: C) {
+  const envList = envAdminEmails(c.env);
+  const dbList = (await dbAdminEmails(c.env)).filter((e) => !envList.includes(e));
+  const me = c.get('session')!.email.toLowerCase();
+  const err = c.req.query('admin_err');
+  return html`<h2 id="admins">Admins</h2>
+  ${err ? html`<div class="banner bad">${err}</div>` : ''}
+  <div class="card" style="max-width:720px"><table><thead><tr><th>Email</th><th>Source</th><th></th></tr></thead><tbody>
+    ${envList.map((e) => html`<tr><td>${e}</td><td class="small muted">ADMIN_EMAILS setting (change in wrangler.toml)</td><td></td></tr>`)}
+    ${dbList.map((e) => html`<tr><td>${e}</td><td class="small muted">Added here</td><td>${e === me ? html`<span class="small muted">You</span>` : html`<form method="post" action="/admin/admins/remove"><input type="hidden" name="email" value="${e}"><button class="btn sm danger">Remove</button></form>`}</td></tr>`)}
+  </tbody></table>
+  <form class="row" method="post" action="/admin/admins/add" style="margin-top:12px"><input type="email" name="email" placeholder="teammate@company.com" required style="min-width:260px"><button class="btn sm primary">Add admin</button></form>
+  <p class="small muted">Admins see the whole cap table, can change records and see every holder's documents. They log in with an emailed link like holders.</p></div>`;
+}
+
+admin.post('/admin/admins/add', async (c) => {
+  const email = str((await c.req.parseBody()).email).toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return c.redirect('/admin/settings?admin_err=' + encodeURIComponent('Enter a valid email') + '#admins');
+  if (envAdminEmails(c.env).includes(email) || (await dbAdminEmails(c.env)).includes(email)) return c.redirect('/admin/settings#admins');
+  await run(c.env.DB, 'INSERT INTO admins (email, added_by) VALUES (?,?)', email, actor(c));
+  await audit(c.env.DB, actor(c), 'admin_added', 'admin', null, null, { email }, ip(c));
+  return c.redirect('/admin/settings#admins');
+});
+
+admin.post('/admin/admins/remove', async (c) => {
+  const email = str((await c.req.parseBody()).email).toLowerCase();
+  if (envAdminEmails(c.env).includes(email)) return c.redirect('/admin/settings?admin_err=' + encodeURIComponent(`${email} is in ADMIN_EMAILS and can only be removed there`) + '#admins');
+  if (email === c.get('session')!.email.toLowerCase()) return c.redirect('/admin/settings?admin_err=' + encodeURIComponent("You can't remove yourself") + '#admins');
+  const row = await one(c.env.DB, 'SELECT * FROM admins WHERE lower(email)=?', email);
+  if (!row) return c.redirect('/admin/settings#admins');
+  await run(c.env.DB, 'DELETE FROM admins WHERE lower(email)=?', email);
+  await audit(c.env.DB, actor(c), 'admin_removed', 'admin', null, row, null, ip(c));
+  return c.redirect('/admin/settings#admins');
+});
+
+// ---------- Plans: post-termination periods and plan documents ----------
+async function plansSection(c: C) {
+  const plans = await all<any>(c.env.DB, 'SELECT * FROM plans ORDER BY id');
+  const docs = await planDocs(c.env.DB);
+  return html`<h2 id="plans">Equity plans</h2>
+  ${plans.map((p) => html`<div class="card" style="max-width:720px;margin-bottom:12px"><h3 style="margin-top:0">${p.name}</h3>
+    <form class="stack" method="post" action="/admin/plans/${p.id}" style="max-width:none">
+      <div class="small muted">Post-termination exercise periods (months). Used when you record a termination, unless the grant has its own value.</div>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">${PTE_REASONS.map(([k, l]) => html`<label>${l}<input type="number" min="0" max="600" name="${pteColumn(k)}" value="${p[pteColumn(k)] ?? PTE_DEFAULTS[k]}" required></label>`)}</div>
+      <div><button class="btn sm primary">Save periods</button></div></form>
+    <h3>Plan documents</h3><p class="small muted" style="margin-top:0">Every holder can see and download these on their equity page and on each grant.</p>
+    ${planDocsList(docs.filter((d) => d.owner_type === 'company' || d.owner_id === p.id))}
+    <form class="row" method="post" enctype="multipart/form-data" action="/admin/upload?owner_type=plan&owner_id=${p.id}&back=/admin/settings%23plans" style="margin-top:8px"><select name="kind">${PLAN_DOC_KINDS.map((k) => html`<option>${k}</option>`)}<option>Other plan document</option></select><input type="file" name="file" required><button class="btn sm">Upload</button></form>
+  </div>`)}`;
+}
+
+admin.post('/admin/plans/:id', async (c) => {
+  const id = int(c.req.param('id'));
+  const p = await one<any>(c.env.DB, 'SELECT * FROM plans WHERE id=?', id);
+  if (!p) return c.notFound();
+  const f = await c.req.parseBody();
+  const after: Record<string, number> = {};
+  for (const [k] of PTE_REASONS) { const n = int(f[pteColumn(k)]); if (!(n >= 0 && n <= 600)) return c.text('Months must be a whole number from 0 to 600', 400); after[pteColumn(k)] = n; }
+  const changed = Object.keys(after).filter((k) => p[k] !== after[k]);
+  if (changed.length) {
+    await run(c.env.DB, `UPDATE plans SET ${changed.map((k) => `${k}=?`).join(', ')} WHERE id=?`, ...changed.map((k) => after[k]), id);
+    await audit(c.env.DB, actor(c), 'update_plan_pte', 'plan', id, Object.fromEntries(changed.map((k) => [k, p[k]])), Object.fromEntries(changed.map((k) => [k, after[k]])), ip(c));
+  }
+  return c.redirect('/admin/settings#plans');
 });
 admin.post('/admin/settings', async (c) => {
   const f = await c.req.parseBody();

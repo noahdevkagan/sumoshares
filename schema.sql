@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS stakeholders (
   email TEXT,
   relationship TEXT,              -- Employee, Ex-Employee, Consultant, Ex-Consultant, Investor, Advisor, Founder
   termination_date TEXT,          -- YYYY-MM-DD
+  termination_reason TEXT,        -- voluntary | involuntary | cause | death | disability | retirement
   address TEXT,
   external_id TEXT,               -- id from Carta / OCF import
   created_at TEXT DEFAULT (datetime('now'))
@@ -33,7 +34,14 @@ CREATE TABLE IF NOT EXISTS plans (
   reserved INTEGER NOT NULL,      -- total shares reserved for the plan
   class_id INTEGER REFERENCES stock_classes(id),
   board_approval_date TEXT,
-  expiration_date TEXT
+  expiration_date TEXT,
+  -- post-termination exercise periods (months) by termination reason
+  pte_voluntary_months INTEGER DEFAULT 3,
+  pte_involuntary_months INTEGER DEFAULT 3,
+  pte_cause_months INTEGER DEFAULT 3,
+  pte_death_months INTEGER DEFAULT 12,
+  pte_disability_months INTEGER DEFAULT 12,
+  pte_retirement_months INTEGER DEFAULT 3
 );
 
 -- One row per certificate (kind=share) or grant (kind=option)
@@ -58,7 +66,18 @@ CREATE TABLE IF NOT EXISTS securities (
   status TEXT DEFAULT 'outstanding', -- shares: outstanding|canceled|repurchased|transferred ; options derive from transactions
   source_security_id INTEGER REFERENCES securities(id), -- share issued from an exercise / transfer
   notes TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
+  created_at TEXT DEFAULT (datetime('now')),
+  -- per-grant post-termination exercise periods (months); NULL = use the plan's
+  pte_voluntary_months INTEGER,
+  pte_involuntary_months INTEGER,
+  pte_cause_months INTEGER,
+  pte_death_months INTEGER,
+  pte_disability_months INTEGER,
+  pte_retirement_months INTEGER,
+  -- approvals (NULL = not recorded)
+  board_approval_date TEXT,
+  approved_by TEXT,               -- who signed for the company
+  accepted_at TEXT                -- when the holder accepted the grant
 );
 CREATE INDEX IF NOT EXISTS idx_securities_holder ON securities(stakeholder_id);
 
@@ -110,7 +129,8 @@ CREATE TABLE IF NOT EXISTS valuations (
 
 CREATE TABLE IF NOT EXISTS documents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_type TEXT NOT NULL,       -- company | stakeholder | security | valuation | exercise
+  owner_type TEXT NOT NULL,       -- company | plan | stakeholder | security | valuation | exercise
+                                  -- plan docs (owner_type plan, or company with a plan-document kind) are visible to every holder
   owner_id INTEGER,
   kind TEXT,                      -- grant agreement, certificate, 409A, board consent, exercise agreement, other
   filename TEXT NOT NULL,
@@ -130,6 +150,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
   after_json TEXT,
   ip TEXT,
   at TEXT DEFAULT (datetime('now'))
+);
+
+-- Admins added in the app, on top of the ADMIN_EMAILS env var (env admins can't be removed in the UI)
+CREATE TABLE IF NOT EXISTS admins (
+  email TEXT PRIMARY KEY,
+  added_by TEXT,
+  added_at TEXT DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS login_tokens (

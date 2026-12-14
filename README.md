@@ -78,6 +78,8 @@ npx wrangler r2 bucket create sumoshares-docs
 npx wrangler d1 execute sumoshares --remote --file=schema.sql
 ```
 
+Upgrading an existing install: run each new file in `migrations/` once, in order, before deploying (for example `npx wrangler d1 execute sumoshares --remote --env production --file=migrations/0001_grant_detail.sql`). Fresh installs don't need them, `schema.sql` already has every column.
+
 Edit `wrangler.toml`: under `[env.production]` set the `routes` line to your domain, and under `[env.production.vars]` set `APP_URL`, `ADMIN_EMAILS` and `MAIL_FROM` (an address on your domain). Keep `routes` under `[env.production]` and not under `.vars`, or Cloudflare treats it as plain text.
 
 Email: in SendFox, add your domain under **Settings > Domains** and add the 3 DNS records it shows, then create a transactional API key under **Transactional** and run `npx wrangler secret put SENDFOX_API_KEY --env production`. `MAIL_FROM` must be on that domain. Prefer Resend? Set `RESEND_API_KEY` as a secret instead.
