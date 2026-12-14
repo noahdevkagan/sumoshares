@@ -11,7 +11,7 @@ export const newApp = () => new Hono<AppEnv>();
 
 export function page(c: C, title: string, body: HtmlEscapedString | Promise<HtmlEscapedString>, active?: string, adminNav?: boolean) {
   const s = c.get('session');
-  return c.html(layout({ title, appName: c.env.APP_NAME, who: s?.email, admin: adminNav ?? !!s?.isAdmin, active, body }));
+  return c.html(layout({ title, appName: c.env.APP_NAME, who: s?.email, admin: adminNav ?? !!s?.isAdmin, isAdmin: !!s?.isAdmin, active, body }));
 }
 
 export const ip = (c: C) => c.req.header('cf-connecting-ip') || '';

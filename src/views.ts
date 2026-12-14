@@ -58,13 +58,13 @@ document.querySelectorAll('table.sortable').forEach(t=>{t.querySelectorAll('th[d
 const q=document.getElementById('q');if(q){q.addEventListener('input',()=>{const s=q.value.toLowerCase();document.querySelectorAll('table.searchable tbody tr').forEach(r=>{r.style.display=r.innerText.toLowerCase().includes(s)?'':'none'})})}
 `;
 
-export function layout(opts: { title: string; appName: string; who?: string; admin?: boolean; active?: string; body: H }) {
+export function layout(opts: { title: string; appName: string; who?: string; admin?: boolean; isAdmin?: boolean; active?: string; body: H }) {
   const nav = opts.admin
     ? [['/admin', 'Cap table'], ['/admin/holders', 'Holders'], ['/admin/securities', 'Securities'], ['/admin/exercises', 'Exercises'], ['/admin/valuations', '409A'], ['/admin/reports', 'Reports'], ['/admin/audit', 'Audit log'], ['/admin/settings', 'Settings'], ['/me', 'My equity']]
-    : opts.who ? [['/me', 'My equity'], ['/me/requests', 'Exercise requests']] : [];
+    : opts.who ? [...(opts.isAdmin ? [['/admin', 'Admin dashboard']] : []), ['/me', 'My equity'], ['/me/requests', 'Exercise requests']] : [];
   return html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${opts.title} · ${opts.appName}</title><style>${raw(CSS)}</style></head><body>
-<header class="top"><a class="brand" href="${opts.admin ? '/admin' : '/me'}">${opts.appName}</a>
+<header class="top"><a class="brand" href="${opts.admin || opts.isAdmin ? '/admin' : '/me'}">${opts.appName}</a>
 <nav>${nav.map(([h, l]) => html`<a href="${h}" class="${opts.active === h ? 'on' : ''}">${l}</a>`)}</nav>
 ${opts.who ? html`<span class="who">${opts.who} · <a href="/logout">Log out</a></span>` : ''}</header>
 <main>${opts.body}</main><script>${raw(SORT_JS)}</script></body></html>`;
