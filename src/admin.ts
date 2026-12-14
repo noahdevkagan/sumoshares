@@ -1,7 +1,7 @@
 import { html } from './views';
 import { newApp, page, requireAdmin, ip, actor, int, num, str, dateOk, type C } from './app';
 import { all, one, run, audit, loadLedger, currentValuation, setting, nextLabel } from './db';
-import { buildCapTable, optionBalance, optionDeadline, shareOutstanding, today, addDays, addMonths, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, PTE_REASONS, PTE_DEFAULTS, pteColumn, isPteReason, pteLabel, postTerminationDeadline, type Security, type PteReason } from './logic';
+import { buildCapTable, optionBalance, optionDeadline, shareOutstanding, today, addDays, addMonths, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, PTE_REASONS, PTE_DEFAULTS, pteColumn, ptePeriods, isPteReason, pteLabel, postTerminationDeadline, type Security, type PteReason } from './logic';
 import { sendMail } from './mail';
 import { createLoginToken, envAdminEmails, dbAdminEmails } from './auth';
 import { loadGrant, grantSections, grantHeader, planDocsList, planDocs, PLAN_DOC_KINDS } from './grant';
@@ -107,8 +107,13 @@ admin.get('/admin/holders/:id', async (c) => {
   const reqs = await all<any>(c.env.DB, 'SELECT * FROM exercise_requests WHERE stakeholder_id=? ORDER BY id DESC', id);
   const unvested = secs.filter((s) => s.kind === 'option').reduce((a, s) => a + optionBalance(s, L.txs, today(), h.termination_date).unvested, 0);
   const sent = c.req.query('invited');
-  const plan1 = L.plans[0];
-  const ptePlanSummary = (k: PteReason) => { const m = plan1?.[pteColumn(k)] ?? PTE_DEFAULTS[k]; return `${m} month${m === 1 ? '' : 's'}`; };
+  // Reason labels show this holder's actual periods (plan value or grant override), not the first plan's.
+  const optSecs = secs.filter((s) => s.kind === 'option');
+  const ptePlanSummary = (k: PteReason) => {
+    const ms = [...new Set(optSecs.length ? optSecs.map((s) => ptePeriods(s, L.plans.find((p) => p.id === s.plan_id))[k].months) : [L.plans[0]?.[pteColumn(k)] ?? PTE_DEFAULTS[k]])];
+    return ms.length > 1 ? 'varies by grant' : `${ms[0]} month${ms[0] === 1 ? '' : 's'}`;
+  };
+  const canAdvise = !h.termination_date && ADVISOR_FROM.includes((h.relationship || '').toLowerCase());
   const body = html`<p><a href="/admin/holders">← Holders</a></p>
   ${sent ? html`<div class="banner info">Login link sent to ${h.email}.${sent !== '1' ? html` <span class="small">Dev link: <a href="${sent}">${sent}</a></span>` : ''}</div>` : ''}
   <div class="row" style="justify-content:space-between"><h1>${h.name}</h1><div class="row"><a class="btn sm" href="/me?as=${id}">View as holder</a>
@@ -122,10 +127,11 @@ admin.get('/admin/holders/:id', async (c) => {
     <div><h2>Termination</h2><form class="stack card" method="post" action="/admin/holders/${id}/terminate">
       ${h.termination_date ? html`<p>Terminated ${fmtDate(h.termination_date)}${h.termination_reason ? ` (${pteLabel(h.termination_reason).toLowerCase()})` : ''}.</p>` : html`<p class="small muted">Stops vesting, forfeits unvested options (${fmtInt(unvested)} today), and sets the exercise deadline for vested options from each grant's post-termination period for the reason below.</p>`}
       <label>Termination date<input type="date" name="date" value="${h.termination_date || today()}" required></label>
-      <label>Reason<select name="reason">${PTE_REASONS.map(([k, l]) => html`<option value="${k}" ${(h.termination_reason || 'voluntary') === k ? 'selected' : ''}>${l} (${ptePlanSummary(k)})</option>`)}</select></label>
+      <label>Reason<select name="reason"><option value="" ${h.termination_reason ? '' : 'selected'}>${h.termination_date ? 'Not recorded (keeps current deadlines)' : 'Not specified (uses the voluntary period)'}</option>${PTE_REASONS.map(([k, l]) => html`<option value="${k}" ${h.termination_reason === k ? 'selected' : ''}>${l} (${ptePlanSummary(k)})</option>`)}</select></label>
       <label>Custom exercise window in days (optional, overrides the plan)<input type="number" name="days" min="0" placeholder="Leave blank to use the plan"></label>
+      ${h.termination_date ? html`<p class="small muted" style="margin:0">Exercise deadlines are recalculated only if you change the date, the reason, or enter a custom window.</p>` : ''}
       <div><button class="btn danger">${h.termination_date ? 'Update termination' : 'Record termination'}</button></div></form>
-    ${!h.termination_date && h.relationship !== 'Advisor' ? html`<h2>Advisor</h2><form class="card stack" method="post" action="/admin/holders/${id}/advisor">
+    ${canAdvise ? html`<h2>Advisor</h2><form class="card stack" method="post" action="/admin/holders/${id}/advisor">
       <p class="small muted" style="margin:0">For a teammate who leaves but stays on as an advisor. Sets the relationship to Advisor and keeps every grant vesting. No termination date, no forfeiture, no exercise deadline.</p>
       <div><button class="btn">Convert to advisor</button></div></form>` : ''}</div>
   </div>`;
@@ -152,18 +158,26 @@ admin.post('/admin/holders/:id/invite', async (c) => {
   return c.redirect(`/admin/holders/${id}?invited=${c.env.DEV_SHOW_LINKS === '1' ? encodeURIComponent(link) : '1'}`);
 });
 
+const ADVISOR_FROM = ['employee', 'consultant'];
+
 admin.post('/admin/holders/:id/terminate', async (c) => {
   const id = int(c.req.param('id'));
   const f = await c.req.parseBody();
-  const date = str(f.date); const reason = str(f.reason) || 'voluntary';
+  const date = str(f.date); const reasonIn = str(f.reason);
   const customDays = str(f.days) === '' ? null : int(f.days);
-  if (!dateOk(date) || !isPteReason(reason) || (customDays !== null && !(customDays >= 0))) return c.text('Bad date, reason or window', 400);
+  if (!dateOk(date) || (reasonIn !== '' && !isPteReason(reasonIn)) || (customDays !== null && !(customDays >= 0))) return c.text('Bad date, reason or window', 400);
+  const reason = (reasonIn || null) as PteReason | null;
   const L = await loadLedger(c.env.DB);
   const h = L.holders.find((x) => x.id === id);
   if (!h) return c.notFound();
   const before = { termination_date: h.termination_date, termination_reason: h.termination_reason ?? null, relationship: h.relationship };
+  // Recompute deadlines only on first termination or when date, reason or custom window changed, so re-saving the form is a no-op.
+  const recompute = !h.termination_date || h.termination_date !== date || (h.termination_reason ?? null) !== reason || customDays !== null;
   await run(c.env.DB, 'UPDATE stakeholders SET termination_date=?, termination_reason=?, relationship=CASE WHEN relationship LIKE \'Ex-%\' THEN relationship WHEN relationship IN (\'Employee\',\'Consultant\',\'Advisor\') THEN \'Ex-\' || relationship ELSE relationship END WHERE id=?', date, reason, id);
-  const deadlineFor = (s: Security) => customDays !== null ? addDays(date, customDays) : postTerminationDeadline(s, L.plans.find((p) => p.id === s.plan_id), date, reason);
+  const deadlineFor = (s: Security) => {
+    const dl = customDays !== null ? addDays(date, customDays) : postTerminationDeadline(s, L.plans.find((p) => p.id === s.plan_id), date, reason ?? 'voluntary');
+    return s.expiration_date && s.expiration_date < dl ? s.expiration_date : dl; // never past expiration
+  };
   const deadlines: Record<string, string> = {};
   const done: any[] = [];
   for (const s of L.secs.filter((s) => s.stakeholder_id === id && s.kind === 'option')) {
@@ -174,9 +188,11 @@ admin.post('/admin/holders/:id/terminate', async (c) => {
       await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, effective_date, note, actor) VALUES (?, 'forfeit', ?, ?, 'termination', ?)`, s.id, toForfeit, date, actor(c));
       done.push({ label: s.label, forfeited: toForfeit });
     }
-    if (b.exercisable > 0) { const dl = deadlineFor(s); deadlines[s.label] = dl; await run(c.env.DB, 'UPDATE securities SET exercise_deadline=? WHERE id=?', dl, s.id); }
+    // With no reason recorded, an existing deadline is never overwritten (unless a custom window was entered).
+    const keep = !recompute || (reason === null && customDays === null && s.exercise_deadline);
+    if (b.exercisable > 0 && !keep) { const dl = deadlineFor(s); deadlines[s.label] = dl; await run(c.env.DB, 'UPDATE securities SET exercise_deadline=? WHERE id=?', dl, s.id); }
   }
-  await audit(c.env.DB, actor(c), 'terminate', 'stakeholder', id, before, { termination_date: date, termination_reason: reason, custom_days: customDays, deadlines, forfeits: done }, ip(c));
+  await audit(c.env.DB, actor(c), 'terminate', 'stakeholder', id, before, { termination_date: date, termination_reason: reason, custom_days: customDays, deadlines_recomputed: recompute, deadlines, forfeits: done }, ip(c));
   return c.redirect(`/admin/holders/${id}`);
 });
 
@@ -186,6 +202,7 @@ admin.post('/admin/holders/:id/advisor', async (c) => {
   const h = await one<any>(c.env.DB, 'SELECT * FROM stakeholders WHERE id=?', id);
   if (!h) return c.notFound();
   if (h.termination_date) return c.text('This holder already has a termination recorded, so unvested options were forfeited. Converting now would not restore them; fix the termination first.', 400);
+  if (!ADVISOR_FROM.includes((h.relationship || '').toLowerCase())) return c.text('Only an Employee or Consultant can be converted to advisor.', 400);
   await run(c.env.DB, `UPDATE stakeholders SET relationship='Advisor' WHERE id=?`, id);
   await audit(c.env.DB, actor(c), 'convert_to_advisor', 'stakeholder', id, { relationship: h.relationship, termination_date: h.termination_date }, { relationship: 'Advisor', termination_date: null }, ip(c));
   return c.redirect(`/admin/holders/${id}`);
@@ -250,6 +267,8 @@ admin.post('/admin/securities/new', async (c) => {
     label = await nextLabel(c.env.DB, cls?.prefix || 'CS');
     r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, class_id, quantity, price, issue_date, notes) VALUES (?, 'share', ?,?,?,?,?,?)`, label, int(f.stakeholder_id), cls.id, qty, num(f.price), date, str(f.notes));
   } else {
+    const boardDate = str(f.board_date);
+    if (boardDate && !dateOk(boardDate)) return c.text('Board approval date must be YYYY-MM-DD', 400);
     const v = await currentValuation(c.env.DB, date);
     const ep = num(f.exercise_price);
     if (v && ep < v.fmv) return c.text(`Exercise price must be at or above FMV ${v.fmv}`, 400);
@@ -258,9 +277,8 @@ admin.post('/admin/securities/new', async (c) => {
     const pool = buildCapTable(L.holders, L.classes, L.plans, L.secs, L.txs).plans.find((p) => p.plan.id === plan.id)!;
     if (qty > pool.available) return c.text(`Only ${pool.available} options available in ${plan.name}`, 400);
     label = await nextLabel(c.env.DB, 'ES');
-    r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, plan_id, quantity, issue_date, option_type, exercise_price, expiration_date, vest_months, cliff_months, vest_start, notes) VALUES (?, 'option', ?,?,?,?,?,?,?,?,?,?,?)`,
-      label, int(f.stakeholder_id), plan.id, qty, date, str(f.option_type), ep, addMonths(date, 120), int(f.vest_months) || null, int(f.cliff_months) || 0, str(f.vest_start) || date, str(f.notes));
-    if (dateOk(str(f.board_date))) await run(c.env.DB, 'UPDATE securities SET board_approval_date=? WHERE id=?', str(f.board_date), r.meta.last_row_id);
+    r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, plan_id, quantity, issue_date, option_type, exercise_price, expiration_date, vest_months, cliff_months, vest_start, notes, board_approval_date) VALUES (?, 'option', ?,?,?,?,?,?,?,?,?,?,?,?)`,
+      label, int(f.stakeholder_id), plan.id, qty, date, str(f.option_type), ep, addMonths(date, 120), int(f.vest_months) || null, int(f.cliff_months) || 0, str(f.vest_start) || date, str(f.notes), boardDate || null);
   }
   const id = r.meta.last_row_id;
   await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, price, effective_date, actor) VALUES (?, 'issue', ?, ?, ?, ?)`, id, qty, kind === 'share' ? num(f.price) : num(f.exercise_price), date, actor(c));
@@ -340,9 +358,19 @@ admin.post('/admin/securities/:id/details', async (c) => {
     after = { board_approval_date: optDate(f.board_approval_date), approved_by: str(f.approved_by) || null, accepted_at: optDate(f.accepted_at), notes: str(f.notes) || null };
     for (const [k] of PTE_REASONS) after[pteColumn(k)] = optMonths(f[pteColumn(k)]);
   } catch (e) { return c.text((e as Error).message, 400); }
+  // Normalize stored values the same way the form shows them ('' -> null, trimmed, dates as YYYY-MM-DD) so an
+  // untouched field never counts as a change. accepted_at may hold a full timestamp; it's only rewritten if the date differs.
+  const DATE_COLS = ['board_approval_date', 'accepted_at'];
+  const norm = (k: string, v: unknown) => {
+    if (v == null) return null;
+    if (typeof v === 'number') return v;
+    const x = String(v).trim();
+    if (x === '') return null;
+    return DATE_COLS.includes(k) ? x.slice(0, 10) : x;
+  };
   const cols = Object.keys(after);
   const before = Object.fromEntries(cols.map((k) => [k, (s as any)[k] ?? null]));
-  const changed = cols.filter((k) => before[k] !== after[k]);
+  const changed = cols.filter((k) => norm(k, before[k]) !== after[k]);
   if (changed.length) {
     await run(c.env.DB, `UPDATE securities SET ${changed.map((k) => `${k}=?`).join(', ')} WHERE id=?`, ...changed.map((k) => after[k]), id);
     await audit(c.env.DB, actor(c), 'update_grant_details', 'security', id, Object.fromEntries(changed.map((k) => [k, before[k]])), Object.fromEntries(changed.map((k) => [k, after[k]])), ip(c));
@@ -561,7 +589,7 @@ admin.post('/admin/admins/remove', async (c) => {
 // ---------- Plans: post-termination periods and plan documents ----------
 async function plansSection(c: C) {
   const plans = await all<any>(c.env.DB, 'SELECT * FROM plans ORDER BY id');
-  const docs = await planDocs(c.env.DB);
+  const docs = await planDocs(c.env.DB, 'all');
   return html`<h2 id="plans">Equity plans</h2>
   ${plans.map((p) => html`<div class="card" style="max-width:720px;margin-bottom:12px"><h3 style="margin-top:0">${p.name}</h3>
     <form class="stack" method="post" action="/admin/plans/${p.id}" style="max-width:none">

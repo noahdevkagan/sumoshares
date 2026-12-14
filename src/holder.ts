@@ -34,9 +34,9 @@ holder.get('/me', async (c) => {
   const valExpired = !val || (val.expires_on && val.expires_on < today());
   const docs = await all(c.env.DB, `SELECT * FROM documents WHERE (owner_type='stakeholder' AND owner_id=?) OR (owner_type='security' AND owner_id IN (SELECT id FROM securities WHERE stakeholder_id=?)) OR (owner_type='exercise' AND owner_id IN (SELECT id FROM exercise_requests WHERE stakeholder_id=?)) ORDER BY uploaded_at DESC`, id, id, id);
   const open = await all(c.env.DB, `SELECT * FROM exercise_requests WHERE stakeholder_id=? AND status IN ('requested','paid') ORDER BY id DESC`, id);
-  const pdocs = await planDocs(c.env.DB);
   const shares = mine.filter((s) => s.kind === 'share');
   const options = mine.filter((s) => s.kind === 'option');
+  const pdocs = await planDocs(c.env.DB, options.map((s) => s.plan_id));
   const asParam = c.get('session')!.isAdmin && c.req.query('as') ? `?as=${id}` : '';
   const paid = c.req.query('paid');
 
@@ -237,7 +237,10 @@ holder.get('/doc/:id', async (c) => {
   const d = await one<any>(c.env.DB, 'SELECT * FROM documents WHERE id=?', int(c.req.param('id')));
   if (!d) return c.notFound();
   // Holders can open their own docs and the company's plan documents; never other holders' docs or 409A reports.
-  if (!s.isAdmin && !isPlanDoc(d)) {
+  if (!s.isAdmin && isPlanDoc(d) && d.owner_type === 'plan') {
+    // Plan-level docs: only holders with a grant under that plan.
+    if (!s.stakeholderId || !(await one(c.env.DB, `SELECT 1 FROM securities WHERE stakeholder_id=? AND plan_id=? LIMIT 1`, s.stakeholderId, d.owner_id))) return c.notFound();
+  } else if (!s.isAdmin && !isPlanDoc(d)) {
     const owner = d.owner_type === 'stakeholder' ? d.owner_id
       : d.owner_type === 'security' ? (await one<any>(c.env.DB, 'SELECT stakeholder_id FROM securities WHERE id=?', d.owner_id))?.stakeholder_id
       : d.owner_type === 'exercise' ? (await one<any>(c.env.DB, 'SELECT stakeholder_id FROM exercise_requests WHERE id=?', d.owner_id))?.stakeholder_id : null;

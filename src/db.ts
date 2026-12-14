@@ -58,3 +58,19 @@ export async function nextLabel(db: D1Database, prefix: string): Promise<string>
   const max = rows.reduce((m, r) => Math.max(m, Number(r.label.split('-').pop()) || 0), 0);
   return `${prefix}-${max + 1}`;
 }
+
+export const BACKUP_TABLES = ['settings', 'stakeholders', 'stock_classes', 'plans', 'securities', 'transactions', 'exercise_requests', 'valuations', 'documents', 'admins', 'audit_log'];
+/** Tables added by migrations; a backup tolerates these being missing (migration not run yet). Any other error throws. */
+const OPTIONAL_TABLES = new Set(['admins']);
+
+/** Dump every table for a backup. */
+export async function dumpTables(db: D1Database): Promise<Record<string, unknown[]>> {
+  const out: Record<string, unknown[]> = {};
+  for (const t of BACKUP_TABLES) {
+    try { out[t] = await all(db, `SELECT * FROM ${t}`); } catch (e) {
+      if (OPTIONAL_TABLES.has(t) && /no such table/i.test(String((e as Error)?.message ?? e))) { out[t] = []; continue; }
+      throw e;
+    }
+  }
+  return out;
+}

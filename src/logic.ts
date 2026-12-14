@@ -210,7 +210,8 @@ export function vestingRows(s: Security, txs: Tx[], asOf = today(), terminationD
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 const frac = (n: number, d: number) => { const g = gcd(n, d) || 1; return `${n / g}/${d / g}`; };
-const ordinalFrac = (n: number, d: number) => { const g = gcd(n, d) || 1; return `${n / g}/${d / g}th`; };
+// Unreduced, as in option agreements: "12/48ths", not "1/4th".
+const ordinalFrac = (n: number, d: number) => `${n}/${d}${n === 1 ? 'th' : 'ths'}`;
 const span = (m: number) => (m % 12 === 0 ? `${m / 12} year${m === 12 ? '' : 's'}` : `${m} month${m === 1 ? '' : 's'}`);
 
 /** Plain-English description of a grant's vesting schedule. */

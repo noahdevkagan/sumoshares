@@ -14,10 +14,13 @@ export const PLAN_DOC_SQL = `(owner_type='plan' OR (owner_type='company' AND kin
 
 export type Doc = { id: number; owner_type: string; owner_id: number | null; kind: string | null; filename: string; uploaded_at: string };
 
-/** Company/plan documents visible to holders. Pass a plan id to limit plan-level docs to that plan (company-level ones always show). */
-export async function planDocs(db: D1Database, planId?: number | null): Promise<Doc[]> {
-  if (planId == null) return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} ORDER BY uploaded_at DESC, id DESC`);
-  return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} AND (owner_type='company' OR owner_id=?) ORDER BY uploaded_at DESC, id DESC`, planId);
+/** Company/plan documents visible to holders. Company-level plan docs always show; plan-level docs only for the given plans.
+ *  Pass 'all' (admin settings) for every plan's docs. A grant with a null plan_id sees company-level docs only. */
+export async function planDocs(db: D1Database, planIds: (number | null | undefined)[] | 'all'): Promise<Doc[]> {
+  if (planIds === 'all') return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} ORDER BY uploaded_at DESC, id DESC`);
+  const ids = [...new Set(planIds.filter((x): x is number => x != null))];
+  const inPlans = ids.length ? ` OR (owner_type='plan' AND owner_id IN (${ids.map(() => '?').join(',')}))` : '';
+  return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} AND (owner_type='company'${inPlans}) ORDER BY uploaded_at DESC, id DESC`, ...ids);
 }
 
 /** True if a holder may download this document because it's a plan document. */
@@ -43,7 +46,7 @@ export async function loadGrant(db: D1Database, secId: number) {
     all<Tx & { res_label?: string }>(db, 'SELECT t.*, r.label res_label FROM transactions t LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.security_id=? ORDER BY t.effective_date, t.id', secId),
     all<any>(db, 'SELECT e.*, c.label cert_label FROM exercise_requests e LEFT JOIN securities c ON c.id=e.certificate_security_id WHERE e.security_id=? ORDER BY e.id', secId),
     all<Doc>(db, `SELECT * FROM documents WHERE owner_type='security' AND owner_id=? ORDER BY uploaded_at DESC`, secId),
-    planDocs(db, s.plan_id),
+    planDocs(db, [s.plan_id]),
   ]);
   return { s, h: h!, plan, txs, reqs, grantDocs, pdocs };
 }
@@ -107,13 +110,13 @@ export function grantSections(d: GrantData, opts: { admin?: boolean } = {}) {
     ['Grant date', fmtDate(s.issue_date)],
     ['Issued from', plan?.name || ''],
     ['Expiration of option grant', fmtDate(s.expiration_date)],
-    ...(s.exercise_deadline ? [['Post-termination exercise deadline', html`<strong>${fmtDate(s.exercise_deadline)}</strong>`] as [string, unknown]] : []),
-    ...(dl && b.outstanding && dl !== s.expiration_date ? [['Must exercise by', fmtDate(dl)] as [string, unknown]] : []),
+    // optionDeadline = the earlier of the post-termination deadline and expiration.
+    ...(s.exercise_deadline && dl ? [['Post-termination exercise deadline', html`<strong>${fmtDate(dl)}</strong>${dl !== s.exercise_deadline ? html` <span class="small muted">(capped at expiration)</span>` : ''}`] as [string, unknown]] : []),
   ]))}
 
   ${section('exercise-periods', 'Post-termination exercise periods', html`
     ${kvTable(PTE_REASONS.map(([r, l]) => [l, html`${pte[r].months} ${pte[r].months === 1 ? 'Month' : 'Months'}${opts.admin && pte[r].source === 'grant' ? html` <span class="pill">this grant</span>` : ''}${h.termination_reason === r && h.termination_date ? html` <span class="pill warn">applies</span>` : ''}`]))}
-    ${h.termination_date ? html`<p class="small">Terminated ${fmtDate(h.termination_date)}${h.termination_reason ? html` (${pteLabel(h.termination_reason).toLowerCase()})` : ''}.${s.exercise_deadline ? html` Vested options can be exercised until <strong>${fmtDate(s.exercise_deadline)}</strong>.` : ''}</p>` : ''}
+    ${h.termination_date ? html`<p class="small">Terminated ${fmtDate(h.termination_date)}${h.termination_reason ? html` (${pteLabel(h.termination_reason).toLowerCase()})` : ''}.${s.exercise_deadline && dl ? html` Vested options can be exercised until <strong>${fmtDate(dl)}</strong>.` : ''}</p>` : ''}
     <p class="small muted">Refer to your Equity Incentive Plan and Option Agreement (under Documents below) for a more detailed explanation of post-termination exercise periods.</p>
     <h3>Term</h3>${kvTable([['Expiration of option grant', fmtDate(s.expiration_date)]])}`)}
 

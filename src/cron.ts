@@ -1,5 +1,5 @@
 import type { Env } from './db';
-import { one, run, all, loadLedger, currentValuation } from './db';
+import { one, run, all, loadLedger, currentValuation, dumpTables } from './db';
 import { optionBalance, optionDeadline, today, daysUntil, addMonths, fmtDate, fmtInt, fmtUsd } from './logic';
 import { sendMail, adminEmails } from './mail';
 
@@ -62,9 +62,7 @@ export async function daily(env: Env) {
   }
 
   // 3) Nightly backup to R2 (kept; set an R2 lifecycle rule for retention)
-  const tables = ['settings', 'stakeholders', 'stock_classes', 'plans', 'securities', 'transactions', 'exercise_requests', 'valuations', 'documents', 'admins', 'audit_log'];
-  const dump: Record<string, unknown[]> = {};
-  for (const t of tables) dump[t] = await all(env.DB, `SELECT * FROM ${t}`).catch(() => []);
+  const dump = await dumpTables(env.DB);
   await env.DOCS.put(`backups/${d}.json`, JSON.stringify(dump), { httpMetadata: { contentType: 'application/json' } });
   log.push('backup');
 
