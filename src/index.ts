@@ -29,7 +29,7 @@ app.post('/login', async (c) => {
   const f = await c.req.parseBody();
   const email = str(f.email).toLowerCase();
   // Only send to emails we know (holder or admin). Same response either way so emails can't be probed.
-  const known = isAdminEmail(c.env, email) || !!(await one(c.env.DB, 'SELECT 1 FROM stakeholders WHERE lower(email)=?', email));
+  const known = (await isAdminEmail(c.env, email)) || !!(await one(c.env.DB, 'SELECT 1 FROM stakeholders WHERE lower(email)=?', email));
   console.log('[login] request', { known, domain: email.split('@')[1] || '' });
   let dev = '';
   if (known) {
@@ -46,7 +46,7 @@ app.get('/auth', async (c) => {
   if (!email) return c.redirect('/login?bad=1');
   await startSession(c as C, email);
   await audit(c.env.DB, email, 'login', 'session', null, null, null, c.req.header('cf-connecting-ip') || '');
-  return c.redirect(isAdminEmail(c.env, email) ? '/admin' : '/me');
+  return c.redirect((await isAdminEmail(c.env, email)) ? '/admin' : '/me');
 });
 
 // Emergency admin login (works before email is set up). Set ADMIN_BOOTSTRAP_KEY as a secret; delete it once email works.
@@ -76,11 +76,11 @@ app.post('/stripe/webhook', async (c) => {
     if (e && e.status === 'requested' && Math.round(e.cost * 100) === obj.amount_total) {
       await run(c.env.DB, `UPDATE exercise_requests SET status='paid', method='online', paid_at=datetime('now') WHERE id=?`, e.id);
       await audit(c.env.DB, 'stripe', 'exercise_paid', 'exercise_request', e.id, { status: 'requested' }, { session: obj.id, amount: obj.amount_total }, '');
-      await sendMail(c.env, adminEmails(c.env), `Paid online: ${ref} (${fmtUsd(e.cost)})`, `Approve and issue shares: ${c.env.APP_URL}/admin/exercises`);
+      await sendMail(c.env, await adminEmails(c.env), `Paid online: ${ref} (${fmtUsd(e.cost)})`, `Approve and issue shares: ${c.env.APP_URL}/admin/exercises`);
     }
   }
   if (ref && ev.type === 'checkout.session.async_payment_failed') {
-    await sendMail(c.env, adminEmails(c.env), `Online payment failed: ${ref}`, `The holder's bank payment failed. ${c.env.APP_URL}/admin/exercises`);
+    await sendMail(c.env, await adminEmails(c.env), `Online payment failed: ${ref}`, `The holder's bank payment failed. ${c.env.APP_URL}/admin/exercises`);
   }
   return c.json({ received: true });
 });

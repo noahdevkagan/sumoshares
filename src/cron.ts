@@ -1,5 +1,5 @@
 import type { Env } from './db';
-import { one, run, all, loadLedger, currentValuation } from './db';
+import { one, run, all, loadLedger, currentValuation, dumpTables } from './db';
 import { optionBalance, optionDeadline, today, daysUntil, addMonths, fmtDate, fmtInt, fmtUsd } from './logic';
 import { sendMail, adminEmails } from './mail';
 
@@ -25,7 +25,7 @@ export async function daily(env: Env) {
     const left = daysUntil(exp, d);
     for (const step of VAL_STEPS) {
       if (left <= step) {
-        const sent = await once(env, `409a:${v.id}:${step}`, () => sendMail(env, adminEmails(env),
+        const sent = await once(env, `409a:${v.id}:${step}`, async () => sendMail(env, await adminEmails(env),
           left < 0 ? `409A expired ${fmtDate(exp)}: option exercises are paused` : `409A expires in ${left} days (${fmtDate(exp)})`,
           `The current 409A (${fmtUsd(v.fmv)}/share, effective ${fmtDate(v.effective_date)}) ${left < 0 ? 'has expired' : `expires ${fmtDate(exp)}`}.\nHolders can't exercise without a current valuation. Order the new 409A and record it at ${env.APP_URL}/admin/valuations`));
         if (sent) log.push(`409a reminder ${step}`);
@@ -33,7 +33,7 @@ export async function daily(env: Env) {
       }
     }
   } else {
-    await once(env, `409a:none:${d.slice(0, 7)}`, () => sendMail(env, adminEmails(env), 'No 409A on file', `Record one at ${env.APP_URL}/admin/valuations`));
+    await once(env, `409a:none:${d.slice(0, 7)}`, async () => sendMail(env, await adminEmails(env), 'No 409A on file', `Record one at ${env.APP_URL}/admin/valuations`));
   }
 
   // 2) Option deadline reminders to holders, and expire options past their deadline
@@ -62,16 +62,14 @@ export async function daily(env: Env) {
   }
 
   // 3) Nightly backup to R2 (kept; set an R2 lifecycle rule for retention)
-  const tables = ['settings', 'stakeholders', 'stock_classes', 'plans', 'securities', 'transactions', 'exercise_requests', 'valuations', 'documents', 'audit_log'];
-  const dump: Record<string, unknown[]> = {};
-  for (const t of tables) dump[t] = await all(env.DB, `SELECT * FROM ${t}`);
+  const dump = await dumpTables(env.DB);
   await env.DOCS.put(`backups/${d}.json`, JSON.stringify(dump), { httpMetadata: { contentType: 'application/json' } });
   log.push('backup');
 
   // 4) Weekly digest of open requests for admins (Mondays)
   if (new Date(d + 'T00:00:00Z').getUTCDay() === 1) {
     const open = await all<any>(env.DB, `SELECT reference, status, cost FROM exercise_requests WHERE status IN ('requested','paid')`);
-    if (open.length) await sendMail(env, adminEmails(env), `${open.length} open exercise request(s)`, open.map((o) => `${o.reference} ${o.status} ${fmtUsd(o.cost)}`).join('\n') + `\n\n${env.APP_URL}/admin/exercises`);
+    if (open.length) await sendMail(env, await adminEmails(env), `${open.length} open exercise request(s)`, open.map((o) => `${o.reference} ${o.status} ${fmtUsd(o.cost)}`).join('\n') + `\n\n${env.APP_URL}/admin/exercises`);
   }
   return log;
 }

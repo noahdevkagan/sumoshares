@@ -1,7 +1,7 @@
 import type { Context, Next } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Env } from './db';
-import { one, run } from './db';
+import { one, run, all } from './db';
 
 const enc = new TextEncoder();
 const b64url = (buf: ArrayBuffer | Uint8Array) =>
@@ -28,8 +28,26 @@ export type Session = { email: string; isAdmin: boolean; stakeholderId: number |
 const COOKIE = 'ss_session';
 const SESSION_DAYS = 14;
 
-export const isAdminEmail = (env: Env, email: string) =>
-  env.ADMIN_EMAILS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).includes(email.toLowerCase());
+/** Admins from the ADMIN_EMAILS env var. These can't be removed in the UI. */
+export const envAdminEmails = (env: Env) => env.ADMIN_EMAILS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+/** Admins added in Settings (admins table). Empty if the table doesn't exist yet (migration not run). */
+export async function dbAdminEmails(env: Env): Promise<string[]> {
+  try { return (await all<{ email: string }>(env.DB, 'SELECT email FROM admins ORDER BY email')).map((r) => r.email.toLowerCase()); }
+  catch { return []; }
+}
+
+/** Admin = listed in ADMIN_EMAILS or in the admins table. */
+export async function isAdminEmail(env: Env, email: string): Promise<boolean> {
+  const e = email.toLowerCase();
+  if (envAdminEmails(env).includes(e)) return true;
+  try { return !!(await one(env.DB, 'SELECT 1 FROM admins WHERE lower(email)=?', e)); } catch { return false; }
+}
+
+/** Everyone who gets admin notifications. */
+export async function allAdminEmails(env: Env): Promise<string[]> {
+  return [...new Set([...envAdminEmails(env), ...(await dbAdminEmails(env))])];
+}
 
 export async function createLoginToken(env: Env, email: string) {
   const token = randomToken();
@@ -67,7 +85,7 @@ export async function readSession(c: Context<any>): Promise<Session | null> {
   const [email, exp] = payload.split('|');
   if (Number(exp) < Date.now()) return null;
   const sh = await one<{ id: number }>(c.env.DB, 'SELECT id FROM stakeholders WHERE lower(email) = ? ORDER BY id LIMIT 1', email);
-  return { email, isAdmin: isAdminEmail(c.env, email), stakeholderId: sh?.id ?? null };
+  return { email, isAdmin: await isAdminEmail(c.env, email), stakeholderId: sh?.id ?? null };
 }
 
 /** Rejects cross-site POSTs (cheap CSRF guard on top of SameSite=Lax). */
