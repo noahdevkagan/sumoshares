@@ -1,5 +1,5 @@
-import { needsAddress } from './exercises';
 import { sha256 } from './auth';
+import { addressMessage, exerciseTax, missingAddress, missingIsoAddress, needsAddress } from './exercise-tax';
 import { html, raw } from './views';
 import { newApp, page, requireLogin, ip, int, str, type C } from './app';
 import { all, one, run, audit, loadLedger, validValuation, setting } from './db';
@@ -38,11 +38,10 @@ holder.get('/me', async (c) => {
   const open = await all(c.env.DB, `SELECT * FROM exercise_requests WHERE stakeholder_id=? AND status IN ('requested','paid') ORDER BY id DESC`, id);
   const shares = mine.filter((s) => s.kind === 'share');
   const options = mine.filter((s) => s.kind === 'option');
-  const promptAddress = needsAddress(me.address) && options.some(g => g.option_type === 'ISO' &&
-    L.txs.some(t => t.type === 'exercise' && t.security_id === g.id));
   const pdocs = await planDocs(c.env.DB, options.map((s) => s.plan_id));
   const asParam = c.get('session')!.isAdmin && c.req.query('as') ? `?as=${id}` : '';
   const paid = c.req.query('paid');
+  const required = await needsAddress(c.env.DB, id);
 
   const optCards = options.map((s) => {
     const b = optionBalance(s, L.txs, today(), me.termination_date);
@@ -77,7 +76,7 @@ holder.get('/me', async (c) => {
     ${paid ? html`<div class="banner info">Thanks. Your payment for ${paid} is processing. You'll get an email when your shares are issued.</div>` : ''}
     ${valExpired && options.length ? html`<div class="banner warn">Option exercises are paused until the company records its new 409A valuation.</div>` : ''}
     <h1>${me.name}</h1>
-    ${promptAddress ? html`<div class="banner info">Please <a href="#profile">complete your mailing address</a> for your option exercise records.</div>` : ''}
+    ${required && missingAddress(me.address) ? html`<div class="banner info">Please <a href="#profile">complete your mailing address</a> for your option exercise records.</div>` : ''}
     <div class="grid">
       <div class="card stat"><div class="label">Shares owned</div><div class="value">${fmtInt(row?.shares ?? 0)}</div></div>
       <div class="card stat"><div class="label">Options outstanding</div><div class="value">${fmtInt(row?.optionsOutstanding ?? 0)}</div></div>
@@ -94,7 +93,7 @@ holder.get('/me', async (c) => {
     <h2>Your documents</h2>
     ${docs.length ? html`<div class="card">${docs.map((d: any) => html`<div class="row" style="justify-content:space-between;padding:4px 0"><span>${d.kind || 'Document'} · ${d.filename}</span><a href="/doc/${d.id}">Download</a></div>`)}</div>` : html`<p class="muted">No documents yet.</p>`}
     <h2 id="profile">Profile</h2>
-    <form class="stack card" method="post" action="/me/profile${asParam}"><label>Email<input name="email" type="email" value="${me.email || ''}" required></label><label>Mailing address<textarea autocomplete="street-address" placeholder="Street, city, region, postal code and country" name="address" rows="2">${me.address || ''}</textarea></label><div><button class="btn">Save</button></div></form>`;
+    <form class="stack card" method="post" action="/me/profile${asParam}"><label>Email<input name="email" type="email" value="${me.email || ''}" required></label><label>Mailing address${required ? ' (required for ISO exercises)' : ''}<textarea autocomplete="street-address" placeholder="Street, city, region, postal code and country" name="address" rows="2" ${required ? 'required' : ''}>${me.address || ''}</textarea></label><div><button class="btn">Save</button></div></form>`;
   return page(c, 'My equity', body, '/me', false);
 });
 
@@ -104,6 +103,7 @@ holder.post('/me/profile', async (c) => {
   const f = await c.req.parseBody();
   const before = await one(c.env.DB, 'SELECT email, address FROM stakeholders WHERE id=?', id);
   const after = { email: str(f.email).toLowerCase(), address: str(f.address) };
+  if (missingAddress(after.address) && await needsAddress(c.env.DB, id)) return c.text(addressMessage, 400);
   await run(c.env.DB, 'UPDATE stakeholders SET email=?, address=? WHERE id=?', after.email, after.address, id);
   await audit(c.env.DB, c.get('session')!.email, 'update_profile', 'stakeholder', id, before, after, ip(c));
   await sendMail(c.env, await adminEmails(c.env), `Holder profile updated: ${after.email}`, `Stakeholder #${id} changed their profile. Review the update in SumoShares.\n${c.env.APP_URL}/admin/holders/${id}`);
@@ -140,17 +140,20 @@ holder.get('/me/exercise/:id', async (c) => {
   if (!x) return c.notFound();
   const val = await validValuation(c.env.DB, today());
   const dl = optionDeadline(x.s);
+  const tax = exerciseTax(x.s.option_type, x.me, today());
+  const needsMailingAddress = missingIsoAddress(x.s.option_type, tax, x.me.address);
   const blocked = !val ? 'Exercises are paused until the company records its new 409A valuation.' : dl && dl < today() ? 'This grant has expired.' : x.available <= 0 ? 'Nothing available to exercise right now.' : '';
   const agreement = await exerciseAgreement(c);
   const asParam = c.req.query('as') ? `?as=${c.req.query('as')}` : '';
   const body = html`<p><a href="/me${asParam}">← My equity</a></p><h1>Exercise options · ${x.s.option_type} grant ${x.s.label}</h1>
-  ${blocked ? html`<div class="banner warn">${blocked}</div>` : html`
+  ${tax.reason ? html`<div class="banner warn">Current tax treatment: ${tax.type}. ${tax.reason}.</div>` : ''}
+  ${blocked ? html`<div class="banner warn">${blocked}</div>` : needsMailingAddress ? html`<div class="banner warn">${addressMessage} <a href="/me${asParam}#profile">Add your address in Profile</a> before submitting a request.</div>` : html`
   <form class="card" method="post" action="/me/exercise/${x.s.id}${asParam}" style="display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
     <div style="display:grid;gap:12px;align-content:start">
       <label>Options to exercise<input id="qty" name="quantity" type="number" min="1" max="${x.available}" value="${x.available}" required></label>
       <div class="small muted">of ${fmtInt(x.available)} available${x.pending ? html` (${fmtInt(x.pending)} already in an open request)` : ''}</div>
       <dl class="kv"><dt>Exercise price</dt><dd>${fmtUsd(x.s.exercise_price)} per option</dd><dt>Current FMV</dt><dd>${fmtUsd(val!.fmv)} (409A, ${fmtDate(val!.effective_date)})</dd>
-      ${x.s.option_type === 'NSO' ? html`<dt>Taxable spread</dt><dd id="spread"></dd>` : ''}<dt><strong>Total due</strong></dt><dd><strong id="total"></strong></dd></dl>
+      ${tax.type === 'NSO' ? html`<dt>Taxable spread</dt><dd id="spread"></dd>` : ''}<dt><strong>Total due</strong></dt><dd><strong id="total"></strong></dd></dl>
     </div>
     <div style="display:grid;gap:12px;align-content:start">
       <div class="small" style="border:1px solid var(--line);border-radius:8px;padding:10px;max-height:140px;overflow:auto;white-space:pre-wrap">${agreement}</div>
@@ -178,6 +181,8 @@ holder.post('/me/exercise/:id', async (c) => {
   const x = await loadOption(c, int(c.req.param('id')));
   if (!x) return c.notFound();
   const f = await c.req.parseBody();
+  const tax = exerciseTax(x.s.option_type, x.me, today());
+  if (missingIsoAddress(x.s.option_type, tax, x.me.address)) return c.text(addressMessage, 400);
   const qty = int(f.quantity);
   const val = await validValuation(c.env.DB, today());
   const dl = optionDeadline(x.s);
@@ -195,8 +200,8 @@ holder.post('/me/exercise/:id', async (c) => {
   const req = await one<any>(c.env.DB, 'SELECT * FROM exercise_requests WHERE reference=?', ref);
   await audit(c.env.DB, c.get('session')!.email, 'exercise_requested', 'exercise_request', req.id, null, req, ip(c));
   const wire = await setting(c.env.DB, 'wire_instructions', '(wire instructions not set)');
-  if (x.me.email) await sendMail(c.env, x.me.email, `Your exercise request ${ref}`, `You requested to exercise ${fmtInt(qty)} ${x.s.option_type} options (grant ${x.s.label}) at ${fmtUsd(x.s.exercise_price)}.\nTotal due: ${fmtUsd(cost)}\n\nWire instructions (include reference ${ref}):\n${wire}\n\nTrack it: ${c.env.APP_URL}/me/requests/${ref}`);
-  await sendMail(c.env, await adminEmails(c.env), `New exercise request ${ref}: ${x.me.name}, ${fmtUsd(cost)}`, `${x.me.name} requested ${fmtInt(qty)} ${x.s.option_type} options from ${x.s.label}. Total ${fmtUsd(cost)}. FMV ${fmtUsd(val.fmv)}.\n${c.env.APP_URL}/admin/exercises`);
+  if (x.me.email) await sendMail(c.env, x.me.email, `Your exercise request ${ref}`, `You requested to exercise ${fmtInt(qty)} options (grant ${x.s.label}) at ${fmtUsd(x.s.exercise_price)}.\nTotal due: ${fmtUsd(cost)}\n\nWire instructions (include reference ${ref}):\n${wire}\n\nTrack it: ${c.env.APP_URL}/me/requests/${ref}`);
+  await sendMail(c.env, await adminEmails(c.env), `New exercise request ${ref}: ${x.me.name}, ${fmtUsd(cost)}`, `${x.me.name} requested ${fmtInt(qty)} options from ${x.s.label}. Current tax treatment: ${tax.type}. Total ${fmtUsd(cost)}. FMV ${fmtUsd(val.fmv)}.\n${c.env.APP_URL}/admin/exercises`);
   return c.redirect(`/me/requests/${ref}`);
 });
 

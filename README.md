@@ -35,7 +35,7 @@ We built it to move AppSumo off Carta (about $10k a year) after seeing we only u
 - Exercise queue: mark paid, approve (issues the next certificate and records FMV), cancel
 - 409A: record valuations; a banner shows from 90 days before expiry; exercises pause automatically if it lapses
 - Readiness compares Carta totals, flags exercise and document gaps, tracks backups and exports Form 3921 inputs by year.
-- Reports: cap table, holders, securities, options, exercises (Form 3921 inputs), transactions, audit log, OCF JSON, full backup
+- Reports: cap table, holders, securities, options, exercises with payroll classification, annual Form 3921 worksheets and fillable employee and corporation PDFs, transactions, audit log, OCF JSON, full backup
 - Audit log of every change; the database blocks edits and deletes on it
 
 **Daily job:** 409A reminders to admins at 90/60/30/7/0 days, option-deadline reminders to holders at 90/30/7 days, auto-expire options past their deadline, nightly JSON and incremental document backups to R2, Monday digest of open requests.
@@ -117,7 +117,17 @@ node --experimental-strip-types scripts/compare-carta.mjs ~/carta-exports --remo
 
 The importer prints warnings for anything it couldn't reproduce exactly (for example a custom vesting schedule). In those cases it uses Carta's vested number. `seed-carta.sql` and `tieout.targets.json` contain your real data and are gitignored. Keep them out of the repo.
 
-Then log in at your domain with an admin email, open **Settings**, and fill in the legal name, wire instructions, exercise agreement text and controller email.
+Then log in at your domain with an admin email, open **Settings**, and fill in the legal name, EIN, company mailing address, wire instructions, exercise agreement text and controller email.
+
+## Preparing Form 3921
+
+1. In **Reports → Form 3921**, choose the transfer year. Follow the holder links to fix missing mailing addresses across all years. ISO requests and approvals require an address. Review addresses imported from Carta for completeness.
+2. Check the worksheet against the ledger. It uses the linked certificate date for the year when available and the actual exercise date for box 2. Missing prices or FMVs stay blank and block PDF preparation. Undated imports, uncertain certificate matches and grants marked disqualified by Carta need manual review. The all-exercises CSV keeps both the grant type and the treatment at exercise.
+3. Confirm eligibility using the [IRS instructions](https://www.irs.gov/instructions/i3921). The report assumes a single issuer transferring its own stock and uses the recorded employment end date. The ordinary [three-month window](https://www.law.cornell.edu/uscode/text/26/422) is independent of grant expiration. A disability termination uses one year, so verify it qualifies. Check estate exercises, rehires, changes in employment status and reporting exceptions separately.
+4. File through [IRS IRIS](https://www.irs.gov/filing/e-file-information-returns-with-iris) or a provider using the full employee TIN from payroll. The worksheet is for review and data entry. SumoShares does not submit returns or send tax forms. Complete the employee TIN offline in the fillable PDFs and check the address lines before furnishing Copy B securely and keeping Copy C. Keep SSNs and completed forms out of SumoShares. The company EIN is in settings, admin worksheets, PDFs and backups.
+5. Record completion in the report. The audit log keeps a fingerprint of the worksheet fields, so changes trigger a review. It cannot track edits made offline. For corrections, follow your filing provider’s process, regenerate corrected copies and record the correction.
+
+The bundled [IRS form](https://www.irs.gov/pub/irs-pdf/f3921.pdf) is the April 2025 revision for 2025 and later years until superseded. Earlier years have worksheets only. Verify the revision and field mappings before replacing `src/f3921.pdf.bin`.
 
 ## Readiness and historical records
 
@@ -131,7 +141,7 @@ Open **Admin → Readiness**. Enter the eight Carta totals for the same day. The
 
 - Open a flagged exercise and verify the quantity, date, option type, strike and exercise-date FMV against the underlying documents. A below-strike value may be confirmed with a source. The `ledger` view uses the latest append-only review and preserves original transactions. Changes to exercise facts do not rewrite signed requests or certificates. Reconcile any differences with the original paperwork.
 - Unknown dates count in balances and have no reporting year. Historical balances remain provisional until dates are verified. If Carta supplied an aggregate for multiple events, obtain the dated events and reconcile the import before signing off. The review form is for one exercise only.
-- The year-specific CSV covers ISO exercises by exercise year. Unresolved ISO dates or uncertain classifications can block export. Have the preparer verify reportable transfers and reporting year, add company and employee tax IDs in the filing system, file and deliver statements. Keep tax IDs out of notes, reviews and uploads. The general exercises CSV includes unresolved rows.
+- The Readiness CSV covers ISO exercises by transfer year. Use Reports → Form 3921 for the working copy with missing values flagged. Unresolved ISO dates or uncertain classifications can block export. Have the preparer verify reportable transfers and reporting year, add company and employee tax IDs in the filing system, file and deliver statements. Keep tax IDs out of notes, reviews and uploads. The general exercises CSV includes unresolved rows.
 - For new grants, collect board consent and signatures externally first. Upload the consent and signed agreement when recording the grant. Only the agreement is shared with the holder. Check older files filed under generic labels manually. The migration makes existing Board consent and 409A labels private. Earlier exercise requests with no saved terms need original evidence.
 - Upload up to 12 historical PDFs at a time, 25 MB combined. Name them `ES-1__grant.pdf`, `ES-1__board.pdf`, `CS-1__certificate.pdf`, `123__exercise.pdf` (ledger transaction ID) or `2025-01-01__409a.pdf` (existing valuation effective date). Bulk files stay private. All filenames must resolve before import. Enter missing historical valuations under **409A** first. Compare the history against Carta even if every grant date has coverage.
 - Use **Save diligence folder** in desktop Chrome over HTTPS or localhost. Choose a secure destination. A completed folder contains `ledger.json` and the documents it indexes. It includes private records and board materials. Review and redact before sharing. A partial folder after an error should be discarded.
@@ -184,7 +194,7 @@ npx wrangler dev
 
 ## Not included (do these outside the app)
 
-409A valuations (buy from a provider), Form 3921 filing (use the exercises export), payroll withholding on NSO exercises, board consents, Rule 701 tracking, SAFEs, warrants and RSUs.
+409A valuations (buy from a provider), IRS submission and employee delivery of Form 3921, payroll withholding on NSO exercises, board consents, Rule 701 tracking, SAFEs, warrants and RSUs.
 
 ## License
 

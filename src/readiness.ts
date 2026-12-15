@@ -46,7 +46,7 @@ readiness.get(home, async (c) => {
   for (const x of rows) {
     if (!mayBeISO(x) || !needsAddress(x.address)) continue;
     const entry = contacts.get(x.stakeholder_id) ?? { holder: x, years: new Set<string>() };
-    entry.years.add(x.effective_date.slice(0, 4) || 'Undated');
+    entry.years.add(x.year || 'Undated');
     contacts.set(x.stakeholder_id, entry);
   }
   const review = rows.filter((x) => issues(x).length);
@@ -88,6 +88,7 @@ readiness.get(home, async (c) => {
     <h2>Form 3921 inputs</h2>
     <div class="card"><form class="row" method="get"><label>Reporting year<input type="number" min="1900" max="${currentYear}" name="year" required value="${year}"></label>
       <button class="btn">Check year</button>
+      <a class="btn" href="/admin/reports/3921?year=${year}">Prepare PDFs and track filings</a>
       ${
         blocked.length
           ? html`<strong>${blocked.length} records need review</strong>`
@@ -115,7 +116,7 @@ readiness.get(home, async (c) => {
     ${
       rows.length
         ? html`<details class="card"><summary>All ${rows.length} exercises and past reviews</summary>
-    ${rows.map((x) => html`<div>${exerciseLink(x)} · ${x.effective_date || 'Unknown date'} · ${x.option_type} · ${x.quantity} shares${x.review_id ? ' · Reviewed' : ''}</div>`)}</details>`
+    ${rows.map((x) => html`<div>${exerciseLink(x)} · ${x.effective_date || 'Unknown date'} · ${x.tax.type} · ${x.quantity} shares${x.review_id ? ' · Reviewed' : ''}</div>`)}</details>`
         : ''
     }
     <h2>409A history</h2><div class="card">

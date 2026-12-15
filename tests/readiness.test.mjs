@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 
-const { outputFiles } = await build({ entryPoints: ['src/index.ts'], bundle: true, write: false, format: 'esm' });
+const { outputFiles } = await build({ entryPoints: ['src/index.ts'], loader: { '.bin': 'binary' }, bundle: true, write: false, format: 'esm' });
 const mf = new Miniflare({
   modules: true,
   script: outputFiles[0].text,

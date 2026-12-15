@@ -11,10 +11,11 @@
     "typecheck": "tsc -p .",
     "import": "node scripts/import-carta.mjs",
     "tieout": "node scripts/tieout.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "esbuild tests/*.test.mjs --bundle --platform=node --packages=external --loader:.bin=binary --format=esm --out-extension:.js=.mjs --outdir=.wrangler/tests && node --test .wrangler/tests/*.test.mjs"
   },
   "dependencies": {
-    "hono": "^4.6.14"
+    "hono": "^4.6.14",
+    "pdf-lib": "^1.17.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241205.0",
