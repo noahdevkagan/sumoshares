@@ -30,14 +30,15 @@ We built it to move AppSumo off Carta (about $10k a year) after seeing we only u
 **Admins** (emails listed in `ADMIN_EMAILS`):
 - Cap table by class with an as-of date picker, fully diluted totals, plan pool
 - Holders table: sortable, searchable, filters (employees, ex-employees, investors, deadline in 90 days), CSV export, "view as holder"
-- Securities: issue shares, grant options (blocks prices below FMV and grants beyond the pool), cancel, repurchase, transfer, forfeit, expire, upload documents
+- Securities: issue shares, record externally approved grants with a signed agreement, board consent and valid grant-date valuation, cancel, repurchase, transfer, forfeit, expire, upload documents
 - Termination: stops vesting, forfeits unvested options, sets the post-termination exercise deadline
 - Exercise queue: mark paid, approve (issues the next certificate and records FMV), cancel
 - 409A: record valuations; a banner shows from 90 days before expiry; exercises pause automatically if it lapses
+- Readiness compares Carta totals, flags exercise and document gaps, tracks backups and exports Form 3921 inputs by year.
 - Reports: cap table, holders, securities, options, exercises (Form 3921 inputs), transactions, audit log, OCF JSON, full backup
 - Audit log of every change; the database blocks edits and deletes on it
 
-**Daily job:** 409A reminders to admins at 90/60/30/7/0 days, option-deadline reminders to holders at 90/30/7 days, auto-expire options past their deadline, nightly JSON backup to R2, Monday digest of open requests.
+**Daily job:** 409A reminders to admins at 90/60/30/7/0 days, option-deadline reminders to holders at 90/30/7 days, auto-expire options past their deadline, nightly JSON and incremental document backups to R2, Monday digest of open requests.
 
 ## Step 1: Export your data from Carta
 
@@ -75,10 +76,13 @@ npx wrangler login
 # Database and storage
 npx wrangler d1 create sumoshares            # paste the database_id into wrangler.toml (both places)
 npx wrangler r2 bucket create sumoshares-docs
+npx wrangler r2 bucket create sumoshares-backups  # separate private backup bucket
 npx wrangler d1 execute sumoshares --remote --file=schema.sql
 ```
 
 Upgrading an existing install: run each new file in `migrations/` once, in order, before deploying (for example `npx wrangler d1 execute sumoshares --remote --env production --file=migrations/0001_grant_detail.sql`). Fresh installs don't need them, `schema.sql` already has every column.
+
+The production `BACKUPS` binding in `wrangler.toml` uses that separate private bucket. Without it, copies stay in the original bucket and Readiness displays a warning.
 
 Edit `wrangler.toml`: under `[env.production]` set the `routes` line to your domain, and under `[env.production.vars]` set `APP_URL`, `ADMIN_EMAILS` and `MAIL_FROM` (an address on your domain). Keep `routes` under `[env.production]` and not under `.vars`, or Cloudflare treats it as plain text.
 
@@ -108,22 +112,48 @@ cp tieout.targets.example.json tieout.targets.json   # fill in your Carta number
 node scripts/tieout.mjs --remote                      # must say "All totals match Carta"
 
 # Check every holder and every outstanding grant (reads the Cap Table and Options Outstanding exports)
-node --experimental-strip-types scripts/compare-carta.mjs ~/carta-exports
+node --experimental-strip-types scripts/compare-carta.mjs ~/carta-exports --remote
 ```
 
 The importer prints warnings for anything it couldn't reproduce exactly (for example a custom vesting schedule). In those cases it uses Carta's vested number. `seed-carta.sql` and `tieout.targets.json` contain your real data and are gitignored. Keep them out of the repo.
 
 Then log in at your domain with an admin email, open **Settings**, and fill in the legal name, wire instructions, exercise agreement text and controller email.
 
+## Readiness and historical records
+
+For existing installations with migration 0001 already applied, first back up the database and R2 files. Create the private `sumoshares-backups` bucket or point the production `BACKUPS` binding at your own separate private bucket. Apply `migrations/0002_readiness.sql` once before deploying the updated Worker. Fresh databases use `schema.sql` only.
+
+```bash
+npx wrangler d1 execute sumoshares --remote --env production --file=migrations/0002_readiness.sql
+```
+
+Open **Admin → Readiness**. Enter the eight Carta totals for the same day. These reference numbers are saved in the audit log. Also compare individual holders, grants, certificates and exercises. A totals match cannot detect offsetting errors.
+
+- Open a flagged exercise and verify the quantity, date, option type, strike and exercise-date FMV against the underlying documents. A below-strike value may be confirmed with a source. The `ledger` view uses the latest append-only review and preserves original transactions. Changes to exercise facts do not rewrite signed requests or certificates. Reconcile any differences with the original paperwork.
+- Unknown dates count in balances and have no reporting year. Historical balances remain provisional until dates are verified. If Carta supplied an aggregate for multiple events, obtain the dated events and reconcile the import before signing off. The review form is for one exercise only.
+- The year-specific CSV covers ISO exercises by exercise year. Unresolved ISO dates or uncertain classifications can block export. Have the preparer verify reportable transfers and reporting year, add company and employee tax IDs in the filing system, file and deliver statements. Keep tax IDs out of notes, reviews and uploads. The general exercises CSV includes unresolved rows.
+- For new grants, collect board consent and signatures externally first. Upload the consent and signed agreement when recording the grant. Only the agreement is shared with the holder. Check older files filed under generic labels manually. The migration makes existing Board consent and 409A labels private. Earlier exercise requests with no saved terms need original evidence.
+- Upload up to 12 historical PDFs at a time, 25 MB combined. Name them `ES-1__grant.pdf`, `ES-1__board.pdf`, `CS-1__certificate.pdf`, `123__exercise.pdf` (ledger transaction ID) or `2025-01-01__409a.pdf` (existing valuation effective date). Bulk files stay private. All filenames must resolve before import. Enter missing historical valuations under **409A** first. Compare the history against Carta even if every grant date has coverage.
+- Use **Save diligence folder** in desktop Chrome over HTTPS or localhost. Choose a secure destination. A completed folder contains `ledger.json` and the documents it indexes. It includes private records and board materials. Review and redact before sharing. A partial folder after an error should be discarded.
+
+### Backups and restore checks
+
+The daily job writes `backups/YYYY-MM-DD.json` and copies up to ten pending documents per run. Use **Back up next files** to drain larger migrations. With a separate `BACKUPS` bucket, the JSON is written to both buckets and files are copied to `documents/<original R2 key>` in the backup bucket. Otherwise, copies live at `backups/documents/<original R2 key>` in `DOCS`. Keep these file copies outside any expiration policy for JSON snapshots.
+
+The count tracks successful writes. It cannot detect later deletion. Test recovery into an isolated database and private bucket before canceling Carta. Restore the raw backup tables with original IDs and deferred foreign keys, restoring documents before valuations. Copy each file back to its original `documents.r2_key`, compare the restored counts and open a sample of files as both admin and holder. Backup progress is deliberately rebuilt after a restore. Remember to retain Worker secrets separately.
+
 ## Before you cancel Carta
 
 1. Tie-out and the per-holder comparison both pass.
 2. All documents are downloaded from Carta (certificates, grant agreements, 409A reports), and the ones holders need are uploaded here.
 3. The next 409A is ordered and you know when the current one expires.
-4. A few holders have tried it, and you've run both systems side by side for a few weeks.
-5. Counsel has confirmed anything unusual (for example, grants made under an older plan).
+4. A few holders have tried it, and you have run both systems side by side for 30 days.
+5. Counsel has reviewed the diligence folder and any unusual grants.
+6. Your accountant has checked historical filings and the reporting handoff, and you have tested a restore.
 
 ## Local development
+
+With Node 22.13+ and dependencies installed, run `npm run typecheck` and `npm test`. Tests use temporary workbooks, in-memory SQLite and local Miniflare bindings, with no external mail delivery.
 
 ```bash
 echo "SESSION_SECRET=dev-secret-change-me" > .dev.vars
@@ -143,6 +173,8 @@ npx wrangler dev
 | `src/holder.ts` | Holder portal, exercise flow, certificates, documents |
 | `src/admin.ts` | Admin screens and ledger actions |
 | `src/reports.ts` | CSV, OCF and backup exports |
+| `src/readiness.ts`, `src/exercises.ts`, `src/reconcile.ts` | Admin checks, historical reviews and comparisons |
+| `src/documents.ts`, `src/backup.ts` | Private document import and backups |
 | `src/cron.ts` | Daily reminders, expirations, backups |
 | `src/auth.ts` | Magic links, signed session cookie, CSRF check, Stripe signature check |
 | `src/mail.ts` | Email via Cloudflare Email Sending or Resend |

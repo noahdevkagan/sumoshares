@@ -1,6 +1,7 @@
+import { pdf, saveDocuments } from './documents';
 import { html } from './views';
 import { newApp, page, requireAdmin, ip, actor, int, num, str, dateOk, type C } from './app';
-import { all, one, run, audit, loadLedger, currentValuation, setting, nextLabel } from './db';
+import { all, one, run, audit, loadLedger, currentValuation, validValuation, setting, nextLabel } from './db';
 import { buildCapTable, optionBalance, optionDeadline, shareOutstanding, today, addDays, addMonths, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, PTE_REASONS, PTE_DEFAULTS, pteColumn, ptePeriods, isPteReason, pteLabel, postTerminationDeadline, type Security, type PteReason } from './logic';
 import { sendMail } from './mail';
 import { createLoginToken, envAdminEmails, dbAdminEmails } from './auth';
@@ -31,6 +32,7 @@ admin.get('/admin', async (c) => {
   const pending = await one<{ n: number; amt: number }>(c.env.DB, `SELECT COUNT(*) n, COALESCE(SUM(cost),0) amt FROM exercise_requests WHERE status IN ('requested','paid')`);
   const soon = cap.byHolder.filter((r) => r.deadline && r.optionsVested > 0 && daysUntil(r.deadline) <= 90 && daysUntil(r.deadline) >= 0);
   const body = html`${await valuationBanner(c)}
+  ${L.txs.some(t => t.type === 'exercise' && !t.effective_date) ? html`<div class="banner warn">Undated exercises count toward balances. Historical totals may be inaccurate. <a href="/admin/readiness">Review dates</a></div>` : ''}
   <div class="row" style="justify-content:space-between"><h1>Cap table</h1>
   <form class="row" method="get"><label class="row" style="display:flex">As of <input type="date" name="asof" value="${asOf}"></label><button class="btn sm">View</button> <a class="btn sm" href="/admin/reports/captable.csv?asof=${asOf}">Export CSV</a></form></div>
   <div class="grid">
@@ -93,7 +95,7 @@ function holderForm(action: string, h: any) {
   const rels = ['Employee', 'Ex-Employee', 'Consultant', 'Ex-Consultant', 'Investor', 'Advisor', 'Ex-Advisor', 'Founder'];
   if (h.relationship && !rels.includes(h.relationship)) rels.push(h.relationship); // keep imported values instead of silently changing them on save
   return html`<form class="stack card" method="post" action="${action}"><label>Name<input name="name" value="${h.name || ''}" required></label><label>Email<input name="email" type="email" value="${h.email || ''}"></label>
-  <label>Relationship<select name="relationship">${rels.map((r) => html`<option ${h.relationship === r ? 'selected' : ''}>${r}</option>`)}</select></label><label>Mailing address<textarea name="address" rows="2">${h.address || ''}</textarea></label><div><button class="btn primary">Save</button></div></form>`;
+  <label>Relationship<select name="relationship">${rels.map((r) => html`<option ${h.relationship === r ? 'selected' : ''}>${r}</option>`)}</select></label><label>Mailing address<textarea id="mailing-address" name="address" rows="2">${h.address || ''}</textarea></label><div><button class="btn primary">Save</button></div></form>`;
 }
 
 admin.get('/admin/holders/:id', async (c) => {
@@ -242,25 +244,31 @@ admin.get('/admin/securities/new', async (c) => {
   const v = await currentValuation(c.env.DB, today());
   const hsel = int(c.req.query('holder'));
   const body = html`<h1>${kind === 'share' ? 'Issue shares' : 'Grant options'}</h1>
-  <form class="stack card" method="post" action="/admin/securities/new"><input type="hidden" name="kind" value="${kind}">
+  <form class="stack card" method="post" enctype="multipart/form-data" action="/admin/securities/new"><input type="hidden" name="kind" value="${kind}">
   <label>Holder<select name="stakeholder_id" required>${holders.map((h) => html`<option value="${h.id}" ${h.id === hsel ? 'selected' : ''}>${h.name}</option>`)}</select></label>
   ${kind === 'share' ? html`<label>Class<select name="class_id">${classes.map((k) => html`<option value="${k.id}">${k.name}</option>`)}</select></label>
     <label>Shares<input name="quantity" type="number" min="1" required></label><label>Price per share ($)<input name="price" type="number" step="0.0001" min="0" required></label>`
   : html`<label>Plan<select name="plan_id">${plans.map((p) => html`<option value="${p.id}">${p.name}</option>`)}</select></label>
     <label>Type<select name="option_type"><option>ISO</option><option>NSO</option></select></label><label>Options<input name="quantity" type="number" min="1" required></label>
-    <label>Exercise price ($)<input name="exercise_price" type="number" step="0.0001" min="${v?.fmv ?? 0}" value="${v?.fmv ?? ''}" required></label><div class="small muted">Must be at or above current FMV ${v ? fmtUsd(v.fmv) : ''}.</div>
+    <label>Exercise price ($)<input name="exercise_price" type="number" step="0.0001" min="0" value="${v?.fmv ?? ''}" required></label><div class="small muted">Must cover FMV on the grant date. Today’s FMV ${v ? fmtUsd(v.fmv) : ''}.</div>
     <div class="row"><label>Vesting months<input name="vest_months" type="number" value="48"></label><label>Cliff months<input name="cliff_months" type="number" value="12"></label><label>Vesting start<input name="vest_start" type="date" value="${today()}"></label></div>
-    <label>Board approval date<input name="board_date" type="date"></label>`}
+    <strong>Approval and signatures</strong>
+    <p class="small muted">Collect signatures externally. Record the grant here once the board and both signers have completed the paperwork.</p>
+    <label>Board approval date<input name="board_date" type="date" max="${today()}" required></label>
+    <label>Signed board consent · admins only<input name="consent" type="file" accept=".pdf" required></label>
+    <label>Company signer<input name="approved_by" required></label>
+    <label>Holder acceptance date<input name="accepted_at" type="date" max="${today()}" required></label>
+    <label>Signed grant agreement · shared with this holder<input name="agreement" type="file" accept=".pdf" required></label>`}
   <label>Issue / grant date<input name="issue_date" type="date" value="${today()}" required></label><label>Notes<input name="notes"></label>
-  <div><button class="btn primary">Create</button></div><p class="small muted">Upload the signed agreement on the next screen.</p></form>`;
+  <div><button class="btn primary">Create</button></div><p class="small muted">${kind === 'share' ? 'Upload the signed agreement on the next screen.' : 'Each PDF can be up to 25 MB.'}</p></form>`;
   return page(c, 'New security', body, '/admin/securities');
 });
 
 admin.post('/admin/securities/new', async (c) => {
   const f = await c.req.parseBody();
   const kind = f.kind === 'option' ? 'option' : 'share';
-  const qty = int(f.quantity); const date = str(f.issue_date);
-  if (!(qty > 0) || !dateOk(date)) return c.text('Quantity and date required', 400);
+  const qty = Number(f.quantity); const date = str(f.issue_date);
+  if (!Number.isSafeInteger(qty) || !(qty > 0) || !dateOk(date)) return c.text('Quantity and date required', 400);
   let label: string; let r;
   if (kind === 'share') {
     const cls = await one<any>(c.env.DB, 'SELECT * FROM stock_classes WHERE id=?', int(f.class_id));
@@ -268,20 +276,40 @@ admin.post('/admin/securities/new', async (c) => {
     r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, class_id, quantity, price, issue_date, notes) VALUES (?, 'share', ?,?,?,?,?,?)`, label, int(f.stakeholder_id), cls.id, qty, num(f.price), date, str(f.notes));
   } else {
     const boardDate = str(f.board_date);
-    if (boardDate && !dateOk(boardDate)) return c.text('Board approval date must be YYYY-MM-DD', 400);
-    const v = await currentValuation(c.env.DB, date);
-    const ep = num(f.exercise_price);
-    if (v && ep < v.fmv) return c.text(`Exercise price must be at or above FMV ${v.fmv}`, 400);
+    const accepted = str(f.accepted_at);
+    if (!dateOk(boardDate) || boardDate > date || date > today()) return c.text('Record board approval on or before the grant date. Neither date can be in the future.', 400);
+    const v = await validValuation(c.env.DB, date);
+    if (!v) return c.text('Record a valid 409A for the grant date before issuing options.', 400);
+    const ep = Number(f.exercise_price);
+    if (!Number.isFinite(ep) || ep < v.fmv) return c.text(`Exercise price must be at or above FMV ${v.fmv}`, 400);
+    if (!dateOk(accepted) || accepted < date || accepted > today() || !str(f.approved_by))
+      return c.text('Enter the company signer and holder acceptance date between grant and today.',400);
+    if (!(await pdf(f.consent)) || !(await pdf(f.agreement))) return c.text('Attach signed board consent and grant agreement PDFs (25 MB each).',400);
     const plan = await one<any>(c.env.DB, 'SELECT * FROM plans WHERE id=?', int(f.plan_id));
+    if (!plan || (plan.expiration_date && plan.expiration_date < date) || !['ISO','NSO'].includes(str(f.option_type)))
+      return c.text('Choose a valid plan and option type.', 400);
     const L = await loadLedger(c.env.DB);
     const pool = buildCapTable(L.holders, L.classes, L.plans, L.secs, L.txs).plans.find((p) => p.plan.id === plan.id)!;
     if (qty > pool.available) return c.text(`Only ${pool.available} options available in ${plan.name}`, 400);
     label = await nextLabel(c.env.DB, 'ES');
-    r = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, plan_id, quantity, issue_date, option_type, exercise_price, expiration_date, vest_months, cliff_months, vest_start, notes, board_approval_date) VALUES (?, 'option', ?,?,?,?,?,?,?,?,?,?,?,?)`,
-      label, int(f.stakeholder_id), plan.id, qty, date, str(f.option_type), ep, addMonths(date, 120), int(f.vest_months) || null, int(f.cliff_months) || 0, str(f.vest_start) || date, str(f.notes), boardDate || null);
+    const db = c.env.DB;
+    const [insert] = await saveDocuments(c, [
+      {file:f.consent as File, kind:'Board consent', owner:'security', id:label, private:true},
+      {file:f.agreement as File, kind:'Grant agreement', owner:'security', id:label, private:false}
+    ], [
+      db.prepare(`INSERT INTO securities (label,kind,stakeholder_id,plan_id,quantity,issue_date,option_type,exercise_price,expiration_date,vest_months,cliff_months,vest_start,notes,board_approval_date,approved_by,accepted_at)
+        VALUES (?, 'option', ?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .bind(label,int(f.stakeholder_id),plan.id,qty,date,str(f.option_type),ep,addMonths(date,120),int(f.vest_months)||null,int(f.cliff_months)||0,str(f.vest_start)||date,str(f.notes),boardDate,str(f.approved_by),accepted),
+      db.prepare(`INSERT INTO transactions(security_id,type,quantity,price,effective_date,actor)
+        SELECT id,'issue',quantity,exercise_price,issue_date,? FROM securities WHERE label=?`).bind(actor(c),label),
+      db.prepare(`INSERT INTO audit_log(actor,action,entity,entity_id,after_json,ip)
+        SELECT ?,'create_option','security',id,?,? FROM securities WHERE label=?`)
+        .bind(actor(c),JSON.stringify({...f,consent:undefined,agreement:undefined,label,valuation_id:v.id}),ip(c),label)
+    ]);
+    return c.redirect(`/admin/securities/${insert.meta.last_row_id}`);
   }
   const id = r.meta.last_row_id;
-  await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, price, effective_date, actor) VALUES (?, 'issue', ?, ?, ?, ?)`, id, qty, kind === 'share' ? num(f.price) : num(f.exercise_price), date, actor(c));
+  await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, price, effective_date, actor) VALUES (?, 'issue', ?, ?, ?, ?)`, id, qty, num(f.price), date, actor(c));
   await audit(c.env.DB, actor(c), `create_${kind}`, 'security', id, null, { ...f, label }, ip(c));
   return c.redirect(`/admin/securities/${id}`);
 });
@@ -298,12 +326,12 @@ admin.get('/admin/securities/:id', async (c) => {
   const b = s.kind === 'option' ? optionBalance(s, L.txs, today(), h.termination_date) : null;
   const out = s.kind === 'share' ? shareOutstanding(s, L.txs) : b!.outstanding;
   const holders = L.holders;
-  const g = s.kind === 'option' ? await loadGrant(c.env.DB, id) : null;
+  const g = s.kind === 'option' ? await loadGrant(c.env.DB, id, true) : null;
   const optionActions = html`<form class="stack" method="post" action="/admin/securities/${id}/action"><label>Action<select name="type"><option value="forfeit">Forfeit</option><option value="expire">Expire</option><option value="cancel">Cancel</option></select></label>
       <label>Options<input name="quantity" type="number" min="1" max="${out}" value="${out}"></label><label>Effective date<input type="date" name="date" value="${today()}" required></label><label>Note<input name="note"></label><div><button class="btn danger">Record</button></div></form>`;
   const history = html`<h2>History</h2><div class="scroll"><table><thead><tr><th>Date</th><th>Type</th><th class="num">Quantity</th><th class="num">Price</th><th class="num">FMV</th><th>Result</th><th>Note</th><th>By</th></tr></thead><tbody>
-  ${txs.length ? txs.map((t) => { const res = L.secs.find((x) => x.id === t.resulting_security_id); return html`<tr><td>${fmtDate(t.effective_date)}</td><td>${t.security_id === id ? t.type : `${t.type} (source)`}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td>${res && res.id !== id ? html`<a href="/admin/securities/${res.id}">${res.label}</a>` : ''}</td><td>${t.note || ''}</td><td class="small">${t.actor || ''}</td></tr>`; }) : html`<tr><td colspan="8" class="muted">No transactions (imported as-is).</td></tr>`}</tbody></table></div>`;
-  const upload = html`<form class="row card noprint" method="post" enctype="multipart/form-data" action="/admin/upload?owner_type=security&owner_id=${id}&back=/admin/securities/${id}" style="margin-top:8px"><select name="kind"><option>Grant agreement</option><option>Stock purchase agreement</option><option>Certificate</option><option>Board consent</option><option>83(b) election</option><option>Other</option></select><input type="file" name="file" required><button class="btn sm">Upload grant document</button></form>`;
+  ${txs.length ? txs.map((t) => { const res = L.secs.find((x) => x.id === t.resulting_security_id); return html`<tr><td>${fmtDate(t.effective_date) || 'Unknown'}</td><td>${t.security_id === id ? t.type : `${t.type} (source)`}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td>${res && res.id !== id ? html`<a href="/admin/securities/${res.id}">${res.label}</a>` : ''}</td><td>${t.note || ''}</td><td class="small">${t.actor || ''}</td></tr>`; }) : html`<tr><td colspan="8" class="muted">No transactions (imported as-is).</td></tr>`}</tbody></table></div>`;
+  const upload = html`<form id="upload" class="row card noprint" method="post" enctype="multipart/form-data" action="/admin/upload?owner_type=security&owner_id=${id}&back=/admin/securities/${id}" style="margin-top:8px"><select name="kind"><option>Grant agreement</option><option>Stock purchase agreement</option><option>Certificate</option><option>Board consent</option><option>83(b) election</option><option>Other</option></select><input type="file" name="file" required><label class="row"><input type="checkbox" name="private" value="1"> Admins only</label><button class="btn sm">Upload</button><span class="small muted">Board consents are always private. Other files are shared with the holder unless marked private.</span></form>`;
   if (g) {
     const pl = g.plan;
     const body = html`${grantHeader(g, { href: `/admin/holders/${h.id}`, label: h.name }, html`<a class="btn sm" href="/me/grants/${id}">Holder view</a>`)}
@@ -341,7 +369,7 @@ admin.get('/admin/securities/:id', async (c) => {
     : optionActions}
     </div></div>
   ${history}
-  <h2>Documents</h2>${docs.map((d) => html`<div class="row" style="justify-content:space-between"><span>${d.kind} · ${d.filename}</span><a href="/doc/${d.id}">Download</a></div>`)}
+  <h2>Documents</h2>${docs.map((d) => html`<div class="row" style="justify-content:space-between"><span>${d.kind} · ${d.filename}${d.admin_only ? ' · Admins only' : ''}</span><a href="/doc/${d.id}">Download</a></div>`)}
   ${upload}`;
   return page(c, s.label, body, '/admin/securities');
 });
@@ -356,6 +384,11 @@ admin.post('/admin/securities/:id/details', async (c) => {
   let after: Record<string, unknown>;
   try {
     after = { board_approval_date: optDate(f.board_approval_date), approved_by: str(f.approved_by) || null, accepted_at: optDate(f.accepted_at), notes: str(f.notes) || null };
+    if ((s.board_approval_date && !after.board_approval_date) || (after.board_approval_date && String(after.board_approval_date) > s.issue_date))
+      return c.text('Keep the board approval date on or before grant.',400);
+    if ((s.accepted_at && !after.accepted_at) || (s.approved_by && !after.approved_by) ||
+        (after.accepted_at && (String(after.accepted_at) < s.issue_date || String(after.accepted_at) > today())))
+      return c.text('Keep signer details and a valid acceptance date.',400);
     for (const [k] of PTE_REASONS) after[pteColumn(k)] = optMonths(f[pteColumn(k)]);
   } catch (e) { return c.text((e as Error).message, 400); }
   // Normalize stored values the same way the form shows them ('' -> null, trimmed, dates as YYYY-MM-DD) so an
@@ -424,27 +457,29 @@ admin.post('/admin/upload', async (c) => {
   const back = c.req.query('back') || '/admin';
   const f = await c.req.parseBody();
   const file = f.file as File;
-  if (!file || typeof file === 'string') return c.text('No file', 400);
+  if (!file || typeof file === 'string' || !file.size) return c.text('No file', 400);
   if (file.size > 25 * 1024 * 1024) return c.text('Max 25 MB', 400);
-  const key = `${ownerType}/${ownerId}/${Date.now()}-${file.name.replace(/[^\w.\- ]/g, '_')}`;
-  await c.env.DOCS.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: file.type } });
-  const r = await run(c.env.DB, 'INSERT INTO documents (owner_type, owner_id, kind, filename, r2_key, content_type, uploaded_by) VALUES (?,?,?,?,?,?,?)', ownerType, ownerId, str(f.kind), file.name, key, file.type, actor(c));
-  await audit(c.env.DB, actor(c), 'upload', 'document', r.meta.last_row_id, null, { ownerType, ownerId, name: file.name }, ip(c));
+  const kind = str(f.kind);
+  if (['Grant agreement','Board consent','Certificate'].includes(kind) && !(await pdf(file)))
+    return c.text('Upload a PDF for this document type.',400);
+  if (ownerType === 'valuation') return c.text('Use Readiness to attach valuation reports.',400);
+  if (ownerType !== 'company' && !(ownerId > 0)) return c.text('Select a record for the attachment.',400);
+  await saveDocuments(c,[{file,owner:ownerType,id:ownerId || null,kind,private:f.private === '1'}]);
   return c.redirect(back.startsWith('/admin') ? back : '/admin');
 });
 
 // ---------- Exercises ----------
 admin.get('/admin/exercises', async (c) => {
   const rows = await all<any>(c.env.DB, `SELECT e.*, st.name, s.label, s.option_type FROM exercise_requests e JOIN stakeholders st ON st.id=e.stakeholder_id JOIN securities s ON s.id=e.security_id ORDER BY CASE e.status WHEN 'paid' THEN 0 WHEN 'requested' THEN 1 ELSE 2 END, e.id DESC`);
-  const hist = await all<any>(c.env.DB, `SELECT t.*, s.label, s.option_type, st.name, r.label res FROM transactions t JOIN securities s ON s.id=t.security_id JOIN stakeholders st ON st.id=s.stakeholder_id LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.type='exercise' ORDER BY t.effective_date DESC LIMIT 200`);
+  const hist = await all<any>(c.env.DB, `SELECT t.*, s.label, coalesce(t.reviewed_type,s.option_type) option_type, st.name, r.label res FROM ledger t JOIN securities s ON s.id=t.security_id JOIN stakeholders st ON st.id=s.stakeholder_id LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.type='exercise' ORDER BY t.effective_date DESC LIMIT 200`);
   const open = rows.filter((r) => ['requested', 'paid'].includes(r.status));
-  const body = html`${await valuationBanner(c)}<div class="row" style="justify-content:space-between"><h1>Exercise queue</h1><a class="btn sm" href="/admin/reports/exercises.csv">Export CSV (Form 3921 inputs)</a></div>
+  const body = html`${await valuationBanner(c)}<div class="row" style="justify-content:space-between"><h1>Exercise queue</h1><a class="btn sm" href="/admin/reports/exercises.csv">Export all exercises</a></div>
   ${open.length ? html`<div class="scroll"><table><thead><tr><th>Reference</th><th>Holder</th><th>Grant</th><th class="num">Options</th><th class="num">Amount</th><th>Method</th><th>Status</th><th>Requested</th><th></th></tr></thead><tbody>
   ${open.map((e) => html`<tr><td><a href="/me/requests/${e.reference}">${e.reference}</a></td><td><a href="/admin/holders/${e.stakeholder_id}">${e.name}</a></td><td>${e.option_type} ${e.label}</td><td class="num">${fmtInt(e.quantity)}</td><td class="num">${fmtUsd(e.cost)}</td><td>${e.method}</td><td>${statusPill(e.status)}</td><td>${fmtDate(e.created_at)}</td>
-  <td class="row" style="flex-wrap:nowrap">${e.status === 'requested' ? html`<form method="post" action="/admin/exercises/${e.id}/paid" class="row" style="flex-wrap:nowrap"><select name="method"><option>wire</option><option>check</option><option>online</option></select><button class="btn sm">Mark paid</button></form>` : html`<form method="post" action="/admin/exercises/${e.id}/approve"><button class="btn sm primary">Approve &amp; issue shares</button></form>`}
+  <td class="row" style="flex-wrap:nowrap">${e.status === 'requested' ? html`<form method="post" action="/admin/exercises/${e.id}/paid" class="row" style="flex-wrap:nowrap"><select name="method"><option>wire</option><option>check</option><option>online</option></select><button class="btn sm">Mark paid</button></form>` : html`<form method="post" action="/admin/exercises/${e.id}/approve"><label>Exercise date<input type="date" name="exercise_date" min="${e.created_at.slice(0,10)}" max="${today()}" required></label><button class="btn sm primary">Approve &amp; issue shares</button></form>`}
   <form method="post" action="/admin/exercises/${e.id}/cancel"><button class="btn sm danger">Cancel</button></form></td></tr>`)}</tbody></table></div>` : html`<p class="muted">No open requests.</p>`}
   <h2>Exercise history (${hist.length})</h2><div class="scroll"><table class="sortable"><thead><tr><th data-sort>Date</th><th data-sort>Holder</th><th data-sort>Grant</th><th data-sort class="num">Options</th><th data-sort class="num">Price</th><th data-sort class="num">FMV</th><th data-sort class="num">Paid</th><th>Certificate</th></tr></thead><tbody>
-  ${hist.map((t) => html`<tr><td data-v="${t.effective_date}">${fmtDate(t.effective_date)}</td><td>${t.name}</td><td>${t.option_type} ${t.label}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td class="num">${fmtUsd((t.price || 0) * t.quantity)}</td><td>${t.res ? html`<a href="/admin/securities/${t.resulting_security_id}">${t.res}</a>` : ''}</td></tr>`)}</tbody></table></div>`;
+  ${hist.map((t) => html`<tr><td data-v="${t.effective_date}"><a href="/admin/readiness/exercises/${t.id}">${fmtDate(t.effective_date) || 'Unknown'}</a></td><td>${t.name}</td><td>${t.option_type} ${t.label}</td><td class="num">${fmtInt(t.quantity)}</td><td class="num">${fmtUsd(t.price)}</td><td class="num">${fmtUsd(t.fmv)}</td><td class="num">${fmtUsd((t.price || 0) * t.quantity)}</td><td>${t.res ? html`<a href="/admin/securities/${t.resulting_security_id}">${t.res}</a>` : ''}</td></tr>`)}</tbody></table></div>`;
   return page(c, 'Exercises', body, '/admin/exercises');
 });
 
@@ -470,30 +505,45 @@ admin.post('/admin/exercises/:id/cancel', async (c) => {
 
 admin.post('/admin/exercises/:id/approve', async (c) => {
   const id = int(c.req.param('id'));
-  const res = await approveExercise(c, id);
+  const form = await c.req.parseBody();
+  const res = await approveExercise(c, id, str(form.exercise_date));
   if (typeof res === 'string') return c.text(res, 400);
   return c.redirect('/admin/exercises');
 });
 
-export async function approveExercise(c: C, id: number): Promise<string | { label: string }> {
+export async function approveExercise(c: C, id: number, d: string): Promise<string | { label: string }> {
   const e = await one<any>(c.env.DB, `SELECT e.*, st.email, st.name, st.termination_date FROM exercise_requests e JOIN stakeholders st ON st.id=e.stakeholder_id WHERE e.id=?`, id);
   if (!e || e.status !== 'paid') return 'Request must be marked paid first';
   const s = await one<Security>(c.env.DB, 'SELECT * FROM securities WHERE id=?', e.security_id);
-  const txs = await all<any>(c.env.DB, 'SELECT * FROM transactions WHERE security_id=?', e.security_id);
-  const b = optionBalance(s!, txs, today(), e.termination_date);
-  if (e.quantity > b.exercisable) return `Only ${b.exercisable} options are exercisable now`;
+  const txs = await all<any>(c.env.DB, 'SELECT * FROM ledger WHERE security_id=?', e.security_id);
+  if (!dateOk(d) || d < e.created_at.slice(0,10) || d > today()) return 'Verify the exercise date between the request date and today.';
+  const deadline = optionDeadline(s!);
+  if (deadline && d > deadline) return 'The exercise date is past the grant deadline.';
+  const b = optionBalance(s!, txs, d, e.termination_date);
+  if (e.quantity > b.exercisable || e.quantity > optionBalance(s!,txs,today(),e.termination_date).exercisable)
+    return 'Insufficient options on the exercise date or today. Check the grant history.';
   const plan = await one<any>(c.env.DB, 'SELECT * FROM plans WHERE id=?', s!.plan_id);
   const cls = await one<any>(c.env.DB, 'SELECT * FROM stock_classes WHERE id=?', plan?.class_id ?? 1);
   const label = await nextLabel(c.env.DB, cls?.prefix || 'CS');
-  const d = today();
-  const fmv = (await currentValuation(c.env.DB, d))?.fmv ?? e.fmv;
-  const ins = await run(c.env.DB, `INSERT INTO securities (label, kind, stakeholder_id, class_id, quantity, price, issue_date, source_security_id, notes) VALUES (?, 'share', ?,?,?,?,?,?,?)`,
-    label, e.stakeholder_id, cls.id, e.quantity, e.exercise_price, d, s!.id, `Exercise ${e.reference} of ${s!.label}`);
-  const newId = ins.meta.last_row_id;
-  await run(c.env.DB, `INSERT INTO transactions (security_id, type, quantity, price, fmv, effective_date, resulting_security_id, note, actor) VALUES (?, 'exercise', ?, ?, ?, ?, ?, ?, ?)`,
-    s!.id, e.quantity, e.exercise_price, fmv, d, newId, e.reference, actor(c));
-  await run(c.env.DB, `UPDATE exercise_requests SET status='approved', approved_at=datetime('now'), approved_by=?, certificate_security_id=?, fmv=? WHERE id=?`, actor(c), newId, fmv, id);
-  await audit(c.env.DB, actor(c), 'exercise_approved', 'exercise_request', id, { status: 'paid' }, { certificate: label, fmv }, ip(c));
+  const valuation = await validValuation(c.env.DB, d);
+  if (!valuation) return 'Record a valid 409A before approving an exercise.';
+  const fmv = valuation.fmv;
+  const db = c.env.DB;
+  const [issued] = await db.batch([
+    db.prepare(`INSERT INTO securities(label,kind,stakeholder_id,class_id,quantity,price,issue_date,source_security_id,notes)
+      SELECT ?,'share',stakeholder_id,?,quantity,exercise_price,?,security_id,? FROM exercise_requests WHERE id=? AND status='paid'`)
+      .bind(label,cls.id,d,`Exercise ${e.reference} of ${s!.label}`,id),
+    db.prepare(`INSERT INTO transactions(security_id,type,quantity,price,fmv,effective_date,resulting_security_id,note,actor)
+      SELECT source_security_id,'exercise',quantity,price,?,issue_date,id,?,? FROM securities WHERE label=? AND changes()=1`)
+      .bind(fmv,e.reference,actor(c),label),
+    db.prepare(`UPDATE exercise_requests SET status='approved',approved_at=datetime('now'),approved_by=?,
+      certificate_security_id=(SELECT id FROM securities WHERE label=?) WHERE id=? AND changes()=1`).bind(actor(c),label,id),
+    db.prepare(`INSERT INTO audit_log(actor,action,entity,entity_id,before_json,after_json,ip)
+      SELECT ?,'exercise_approved','exercise_request',?,?,?,? WHERE changes()=1`)
+      .bind(actor(c),id,JSON.stringify({status:'paid'}),JSON.stringify({certificate:label,fmv,date:d,valuation_id:valuation.id}),ip(c))
+  ]);
+  if (!issued.meta.changes) return 'This request has already been processed.';
+  const newId = issued.meta.last_row_id;
   const summary = `Exercise ${e.reference}\nHolder: ${e.name}\nGrant: ${s!.option_type} ${s!.label}\nOptions exercised: ${fmtInt(e.quantity)} at ${fmtUsd(e.exercise_price)}\nAmount paid: ${fmtUsd(e.cost)}\nFMV on exercise date (${d}): ${fmtUsd(fmv)}\nSpread: ${fmtUsd(Math.max(0, (fmv - e.exercise_price) * e.quantity))}\nNew certificate: ${label}`;
   if (e.email) await sendMail(c.env, e.email, `Your shares are issued (${label})`, `${summary}\n\nView your certificate: ${c.env.APP_URL}/certificate/${newId}`);
   const controller = await setting(c.env.DB, 'controller_email', '');
@@ -506,7 +556,7 @@ admin.get('/admin/valuations', async (c) => {
   const rows = await all<any>(c.env.DB, 'SELECT v.*, d.filename FROM valuations v LEFT JOIN documents d ON d.id=v.document_id ORDER BY effective_date DESC');
   const body = html`${await valuationBanner(c)}<h1>409A valuations</h1>
   <div class="scroll"><table><thead><tr><th>Effective</th><th class="num">FMV per share</th><th>Provider</th><th>Expires</th><th>Report</th></tr></thead><tbody>
-  ${rows.map((v) => html`<tr><td>${fmtDate(v.effective_date)}</td><td class="num">${fmtUsd(v.fmv)}</td><td>${v.provider || ''}</td><td>${fmtDate(v.expires_on)}</td><td>${v.document_id ? html`<a href="/doc/${v.document_id}">${v.filename}</a>` : ''}</td></tr>`)}</tbody></table></div>
+  ${rows.map((v) => html`<tr><td>${fmtDate(v.effective_date)}</td><td class="num">${fmtUsd(v.fmv)}</td><td>${v.provider || ''}</td><td>${fmtDate(v.expires_on)}</td><td>${v.document_id ? html`<a href="/doc/${v.document_id}">${v.filename}</a>` : html`<a href="/admin/readiness#upload">Attach PDF</a>`}</td></tr>`)}</tbody></table></div>
   <h2>Record a new 409A</h2><form class="stack card" method="post" enctype="multipart/form-data" action="/admin/valuations"><label>Effective date<input type="date" name="effective_date" required></label><label>FMV per common share ($)<input name="fmv" type="number" step="0.0001" min="0" required></label><label>Provider<input name="provider"></label><label>Report (PDF)<input type="file" name="file"></label><div><button class="btn primary">Save</button></div><p class="small muted">Expires 12 months after the effective date. Admins get reminders at 90, 60, 30 and 7 days.</p></form>`;
   return page(c, '409A', body, '/admin/valuations');
 });
@@ -518,9 +568,10 @@ admin.post('/admin/valuations', async (c) => {
   let docId: number | null = null;
   const file = f.file as File;
   if (file && typeof file !== 'string' && file.size) {
-    const key = `valuation/${d}-${file.name.replace(/[^\w.\- ]/g, '_')}`;
+    if (!(await pdf(file))) return c.text('Attach a PDF up to 25 MB.',400);
+    const key = `valuation/${crypto.randomUUID()}`;
     await c.env.DOCS.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: file.type } });
-    docId = (await run(c.env.DB, `INSERT INTO documents (owner_type, kind, filename, r2_key, content_type, uploaded_by) VALUES ('company','409A',?,?,?,?)`, file.name, key, file.type, actor(c))).meta.last_row_id;
+    docId = (await run(c.env.DB, `INSERT INTO documents (owner_type, kind, filename, r2_key, content_type, uploaded_by, admin_only) VALUES ('company','409A',?,?,?,?,1)`, file.name, key, file.type, actor(c))).meta.last_row_id;
   }
   const r = await run(c.env.DB, 'INSERT INTO valuations (effective_date, fmv, provider, expires_on, document_id) VALUES (?,?,?,?,?)', d, fmv, str(f.provider), addMonths(d, 12), docId);
   await audit(c.env.DB, actor(c), 'valuation_added', 'valuation', r.meta.last_row_id, null, { d, fmv, provider: f.provider }, ip(c));

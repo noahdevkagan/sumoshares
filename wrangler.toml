@@ -25,6 +25,10 @@ database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
 binding = "DOCS"
 bucket_name = "sumoshares-docs"
 
+[[r2_buckets]]
+binding = "BACKUPS"
+bucket_name = "sumoshares-backups"
+
 [triggers]
 crons = ["0 14 * * *"]   # daily 9am Central
 
@@ -47,5 +51,9 @@ database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
 [[env.production.r2_buckets]]
 binding = "DOCS"
 bucket_name = "sumoshares-docs"
+# Create this separate private bucket before deploying.
+[[env.production.r2_buckets]]
+binding = "BACKUPS"
+bucket_name = "sumoshares-backups"
 [env.production.triggers]
 crons = ["0 14 * * *"]

@@ -12,7 +12,7 @@ export const PLAN_DOC_KINDS = ['Equity Incentive Plan', 'Form of Option Agreemen
 const kindList = PLAN_DOC_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(',');
 export const PLAN_DOC_SQL = `(owner_type='plan' OR (owner_type='company' AND kind IN (${kindList})))`;
 
-export type Doc = { id: number; owner_type: string; owner_id: number | null; kind: string | null; filename: string; uploaded_at: string };
+export type Doc = { admin_only: number; id: number; owner_type: string; owner_id: number | null; kind: string | null; filename: string; uploaded_at: string };
 
 /** Company/plan documents visible to holders. Company-level plan docs always show; plan-level docs only for the given plans.
  *  Pass 'all' (admin settings) for every plan's docs. A grant with a null plan_id sees company-level docs only. */
@@ -20,7 +20,7 @@ export async function planDocs(db: D1Database, planIds: (number | null | undefin
   if (planIds === 'all') return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} ORDER BY uploaded_at DESC, id DESC`);
   const ids = [...new Set(planIds.filter((x): x is number => x != null))];
   const inPlans = ids.length ? ` OR (owner_type='plan' AND owner_id IN (${ids.map(() => '?').join(',')}))` : '';
-  return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} AND (owner_type='company'${inPlans}) ORDER BY uploaded_at DESC, id DESC`, ...ids);
+  return all<Doc>(db, `SELECT * FROM documents WHERE ${PLAN_DOC_SQL} AND admin_only=0 AND (owner_type='company'${inPlans}) ORDER BY uploaded_at DESC, id DESC`, ...ids);
 }
 
 /** True if a holder may download this document because it's a plan document. */
@@ -37,15 +37,15 @@ export function planDocsList(docs: Doc[]) {
   </tbody></table>`;
 }
 
-export async function loadGrant(db: D1Database, secId: number) {
+export async function loadGrant(db: D1Database, secId: number, admin = false) {
   const s = await one<Security>(db, `SELECT * FROM securities WHERE id=? AND kind='option'`, secId);
   if (!s) return null;
   const [h, plan, txs, reqs, grantDocs, pdocs] = await Promise.all([
     one<Stakeholder>(db, 'SELECT * FROM stakeholders WHERE id=?', s.stakeholder_id),
     s.plan_id ? one<Plan>(db, 'SELECT * FROM plans WHERE id=?', s.plan_id) : Promise.resolve(null),
-    all<Tx & { res_label?: string }>(db, 'SELECT t.*, r.label res_label FROM transactions t LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.security_id=? ORDER BY t.effective_date, t.id', secId),
+    all<Tx & { res_label?: string }>(db, 'SELECT t.*, r.label res_label FROM ledger t LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.security_id=? ORDER BY t.effective_date, t.id', secId),
     all<any>(db, 'SELECT e.*, c.label cert_label FROM exercise_requests e LEFT JOIN securities c ON c.id=e.certificate_security_id WHERE e.security_id=? ORDER BY e.id', secId),
-    all<Doc>(db, `SELECT * FROM documents WHERE owner_type='security' AND owner_id=? ORDER BY uploaded_at DESC`, secId),
+    all<Doc>(db, `SELECT * FROM documents WHERE owner_type='security' AND owner_id=? AND (admin_only=0 OR ?=1) ORDER BY uploaded_at DESC`, secId, Number(admin)),
     planDocs(db, [s.plan_id]),
   ]);
   return { s, h: h!, plan, txs, reqs, grantDocs, pdocs };
@@ -87,7 +87,7 @@ export function grantSections(d: GrantData, opts: { admin?: boolean } = {}) {
   const exRows = [
     ...d.reqs.map((e: any) => {
       const tx = txEx.find((x) => x.note === e.reference);
-      return { date: tx?.effective_date || (e.created_at || '').slice(0, 10), ref: e.reference, qty: e.quantity, price: e.exercise_price, cost: e.cost, fmv: tx?.fmv ?? e.fmv, status: e.status as string, certId: e.certificate_security_id, cert: e.cert_label };
+      return { date: tx?.effective_date || (e.created_at || '').slice(0, 10), ref: e.reference, qty: e.quantity, price: tx?.price ?? e.exercise_price, cost: tx?.price != null ? tx.price * e.quantity : e.cost, fmv: tx?.fmv ?? e.fmv, status: e.status as string, certId: e.certificate_security_id, cert: e.cert_label };
     }),
     ...imported.map((x) => ({ date: x.effective_date, ref: '', qty: x.quantity, price: x.price, cost: x.price != null ? Math.round(x.price * x.quantity * 100) / 100 : null, fmv: x.fmv, status: 'approved', certId: x.resulting_security_id, cert: x.res_label })),
   ].sort((a, b) => a.date.localeCompare(b.date));
@@ -121,7 +121,7 @@ export function grantSections(d: GrantData, opts: { admin?: boolean } = {}) {
     <h3>Term</h3>${kvTable([['Expiration of option grant', fmtDate(s.expiration_date)]])}`)}
 
   ${section('exercises', 'Exercises', exRows.length ? html`<div class="scroll"><table><thead><tr><th>Date</th><th>Reference</th><th class="num">Options</th><th class="num">Price</th><th class="num">Total</th><th class="num">FMV</th><th>Status</th><th>Certificate</th></tr></thead><tbody>
-    ${exRows.map((e) => html`<tr><td>${fmtDate(e.date)}</td><td>${e.ref ? html`<a href="/me/requests/${e.ref}">${e.ref}</a>` : html`<span class="muted">Imported</span>`}</td><td class="num">${fmtInt(e.qty)}</td><td class="num">${fmtUsd(e.price)}</td><td class="num">${fmtUsd(e.cost)}</td><td class="num">${fmtUsd(e.fmv)}</td><td>${exStatus[e.status] || e.status}</td><td>${e.certId ? html`<a href="/certificate/${e.certId}">${e.cert || 'View'}</a>` : ''}</td></tr>`)}
+    ${exRows.map((e) => html`<tr><td>${fmtDate(e.date) || "Unknown"}</td><td>${e.ref ? html`<a href="/me/requests/${e.ref}">${e.ref}</a>` : html`<span class="muted">Imported</span>`}</td><td class="num">${fmtInt(e.qty)}</td><td class="num">${fmtUsd(e.price)}</td><td class="num">${fmtUsd(e.cost)}</td><td class="num">${fmtUsd(e.fmv)}</td><td>${exStatus[e.status] || e.status}</td><td>${e.certId ? html`<a href="/certificate/${e.certId}">${e.cert || 'View'}</a>` : ''}</td></tr>`)}
     </tbody></table></div>` : html`<p class="muted">This option grant has not been exercised.</p>`)}
 
   ${section('vesting', 'Vesting schedule', html`
@@ -151,7 +151,7 @@ export function grantSections(d: GrantData, opts: { admin?: boolean } = {}) {
   ${section('documents', 'Documents and notes', html`
     ${planDocsList(d.pdocs)}
     <h3>Grant documents</h3>
-    ${d.grantDocs.length ? html`<table><tbody>${d.grantDocs.map((x) => html`<tr><td style="width:40%">${x.kind || 'Document'}</td><td><a href="/doc/${x.id}">${x.filename}</a></td></tr>`)}</tbody></table>` : html`<p class="muted small">No documents for this grant yet.</p>`}
+    ${d.grantDocs.length ? html`<table><tbody>${d.grantDocs.map((x) => html`<tr><td style="width:40%">${x.kind || 'Document'}${x.admin_only ? ' · Admins only' : ''}</td><td><a href="/doc/${x.id}">${x.filename}</a></td></tr>`)}</tbody></table>` : html`<p class="muted small">No documents for this grant yet.</p>`}
     <h3>Notes</h3><p class="${s.notes ? '' : 'muted small'}" style="white-space:pre-wrap">${s.notes || 'No notes.'}</p>`)}`;
 }
 

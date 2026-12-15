@@ -7,6 +7,7 @@ import { sendMail, adminEmails } from './mail';
 import { holder } from './holder';
 import { admin } from './admin';
 import { reports } from './reports';
+import { readiness } from './readiness';
 import { daily } from './cron';
 import { homePage, REPO_URL } from './home';
 import { fmtUsd } from './logic';
@@ -88,8 +89,9 @@ app.post('/stripe/webhook', async (c) => {
 app.route('/', holder);
 app.route('/', admin);
 app.route('/', reports);
+app.route('/', readiness);
 
-app.notFound((c) => page(c, 'Not found', html`<h1>Not found</h1><p><a href="/">Home</a></p>`));
+app.notFound((c) => { c.status(404); return page(c, 'Not found', html`<h1>Not found</h1><p><a href="/">Home</a></p>`); });
 app.onError((err, c) => { console.error(err); return c.text('Something went wrong: ' + err.message, 500); });
 
 export default {
