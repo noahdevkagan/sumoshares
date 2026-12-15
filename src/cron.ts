@@ -1,5 +1,6 @@
+import { nightlyBackup } from './backup';
 import type { Env } from './db';
-import { one, run, all, loadLedger, currentValuation, dumpTables } from './db';
+import { one, run, all, loadLedger, currentValuation } from './db';
 import { optionBalance, optionDeadline, today, daysUntil, addMonths, fmtDate, fmtInt, fmtUsd } from './logic';
 import { sendMail, adminEmails } from './mail';
 
@@ -62,9 +63,8 @@ export async function daily(env: Env) {
   }
 
   // 3) Nightly backup to R2 (kept; set an R2 lifecycle rule for retention)
-  const dump = await dumpTables(env.DB);
-  await env.DOCS.put(`backups/${d}.json`, JSON.stringify(dump), { httpMetadata: { contentType: 'application/json' } });
-  log.push('backup');
+  const copied = await nightlyBackup(env);
+  log.push(`backup + ${copied} documents`);
 
   // 4) Weekly digest of open requests for admins (Mondays)
   if (new Date(d + 'T00:00:00Z').getUTCDay() === 1) {

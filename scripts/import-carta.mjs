@@ -128,8 +128,10 @@ const exByGrant = new Map();
 for (const e of exRows) {
   const g = secId.get(e['Security ID']); if (!g) { warnings.push(`exercise for unknown grant ${e['Security ID']}`); continue; }
   const qty = i0(e['Quantity Exercised']); const date = d(e['Exercise Date']);
-  const cert = certs.find((c) => !usedCerts.has(c['Security ID']) && c['Stakeholder Name'] === e['Stakeholder Name'] && i0(c['Quantity Issued']) === qty && d(c['Issue Date']) === date)
-    || certs.find((c) => !usedCerts.has(c['Security ID']) && c['Stakeholder Name'] === e['Stakeholder Name'] && i0(c['Quantity Issued']) === qty);
+  if (!date || !(n(e['FMV at Time of Exercise']) > 0)) warnings.push(`${e['Security ID']}: verify exercise date and FMV in Readiness`);
+  const candidates = certs.filter((c) => !usedCerts.has(c['Security ID']) && c['Stakeholder Name'] === e['Stakeholder Name'] && i0(c['Quantity Issued']) === qty && d(c['Issue Date']) === date);
+  const cert = date && candidates.length === 1 ? candidates[0] : null;
+  if (!cert) warnings.push(`${e['Security ID']}: no unique certificate match for ${qty} options on ${date || 'unknown date'}`);
   if (cert) usedCerts.add(cert['Security ID']);
   txs.push({ id: g, type: 'exercise', qty, date, price: n(e['Exercise Price']), fmv: n(e['FMV at Time of Exercise']), res: cert ? secId.get(cert['Security ID']) : null, note: `Imported from Carta (${e['Exercise Type'] || 'exercise'})` });
   exByGrant.set(e['Security ID'], (exByGrant.get(e['Security ID']) || 0) + qty);
@@ -137,9 +139,9 @@ for (const e of exRows) {
 // exercises in the ledger with no row in the Exercised report (older exercises)
 for (const r of ledger.filter((x) => x['Security Type'] !== 'Certificate')) {
   const missing = (r.__exd || 0) - (exByGrant.get(r['Security ID']) || 0);
-  if (missing > 0) { txs.push({ id: secId.get(r['Security ID']), type: 'exercise', qty: missing, date: d(r['Issue Date']), price: n(r['Exercise Price']), note: 'Imported from Carta (exercise date not in report)' }); warnings.push(`${r['Security ID']}: ${missing} exercised with no dated exercise row`); }
+  if (missing > 0) { txs.push({ id: secId.get(r['Security ID']), type: 'exercise', qty: missing, date: null, price: n(r['Exercise Price']), note: 'Imported from Carta (exercise date not in report)' }); warnings.push(`${r['Security ID']}: ${missing} exercised with no dated exercise row`); }
 }
-for (const t of txs) out.push(`INSERT INTO transactions (security_id, type, quantity, price, fmv, effective_date, resulting_security_id, note, actor) VALUES (${t.id},'${t.type}',${t.qty},${q(t.price ?? null)},${q(t.fmv ?? null)},${q(t.date)},${q(t.res ?? null)},${q(t.note)},'carta-import');`);
+for (const t of txs) out.push(`INSERT INTO transactions (security_id, type, quantity, price, fmv, effective_date, resulting_security_id, note, actor) VALUES (${t.id},'${t.type}',${t.qty},${q(t.price ?? null)},${q(t.fmv ?? null)},${t.type === 'exercise' && !t.date ? "''" : q(t.date)},${q(t.res ?? null)},${q(t.note)},'carta-import');`);
 for (const c of certs) if (usedCerts.has(c['Security ID'])) {
   const src = txs.find((t) => t.res === secId.get(c['Security ID']));
   if (src) out.push(`UPDATE securities SET source_security_id=${src.id} WHERE id=${secId.get(c['Security ID'])};`);

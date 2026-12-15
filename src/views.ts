@@ -12,7 +12,7 @@ header.top{display:flex;align-items:center;gap:20px;padding:14px 24px;border-bot
 header.top .brand{font-weight:700;letter-spacing:-.01em;color:var(--ink)}
 header.top nav{display:flex;gap:16px;flex-wrap:wrap}header.top nav a{color:var(--quiet);font-weight:500}header.top nav a.on{color:var(--ink)}
 header.top .who{margin-left:auto;color:var(--quiet);font-size:13px}
-main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}
+html{scroll-padding-top:110px}summary{cursor:pointer}input,select,textarea{min-width:0;max-width:100%}main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:24px;letter-spacing:-.02em;margin:4px 0 16px}h2{font-size:17px;margin:28px 0 10px}
 .muted{color:var(--quiet)}.small{font-size:13px}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
@@ -60,7 +60,7 @@ const q=document.getElementById('q');if(q){q.addEventListener('input',()=>{const
 
 export function layout(opts: { title: string; appName: string; who?: string; admin?: boolean; isAdmin?: boolean; active?: string; body: H }) {
   const nav = opts.admin
-    ? [['/admin', 'Cap table'], ['/admin/holders', 'Holders'], ['/admin/securities', 'Securities'], ['/admin/exercises', 'Exercises'], ['/admin/valuations', '409A'], ['/admin/reports', 'Reports'], ['/admin/audit', 'Audit log'], ['/admin/settings', 'Settings'], ['/me', 'My equity']]
+    ? [['/admin', 'Cap table'], ['/admin/holders', 'Holders'], ['/admin/securities', 'Securities'], ['/admin/exercises', 'Exercises'], ['/admin/valuations', '409A'], ['/admin/readiness', 'Readiness'], ['/admin/reports', 'Reports'], ['/admin/audit', 'Audit log'], ['/admin/settings', 'Settings'], ['/me', 'My equity']]
     : opts.who ? [...(opts.isAdmin ? [['/admin', 'Admin dashboard']] : []), ['/me', 'My equity'], ['/me/requests', 'Exercise requests']] : [];
   return html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${opts.title} · ${opts.appName}</title><style>${raw(CSS)}</style></head><body>

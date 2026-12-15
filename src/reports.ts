@@ -1,3 +1,4 @@
+import { exercises, issues, filingRows } from './exercises';
 import { html } from './views';
 import { newApp, page, requireAdmin, dateOk, type C } from './app';
 import { all, loadLedger, currentValuation, dumpTables } from './db';
@@ -8,24 +9,25 @@ reports.use('/admin/reports*', async (c, next) => { const r = requireAdmin(c as 
 
 function csv(rows: (string | number | null | undefined)[][]) {
   return rows.map((r) => r.map((v) => {
-    const s = v == null ? '' : String(v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    const text = v == null ? '' : String(v);
+    const s = typeof v === 'string' && /^\s*[=+@-]/.test(text) ? "'" + text : text;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }).join(',')).join('\n');
 }
 const send = (c: C, name: string, body: string, type = 'text/csv') =>
-  new Response(body, { headers: { 'Content-Type': `${type}; charset=utf-8`, 'Content-Disposition': `attachment; filename="${name}"` } });
+  new Response(body, { headers: { 'Cache-Control': 'private, no-store', 'Content-Type': `${type}; charset=utf-8`, 'Content-Disposition': `attachment; filename="${name}"` } });
 
-reports.get('/admin/reports', (c) => page(c, 'Reports', html`<h1>Reports and exports</h1><div class="card">
+reports.get('/admin/reports', (c) => page(c, 'Reports', html`<h1>Reports and exports</h1><p><a href="/admin/readiness">Check Form 3921 inputs and download a year-specific CSV →</a></p><div class="card">
   ${[
     ['captable.csv', 'Cap table by holder (add ?asof=YYYY-MM-DD for any date)'],
     ['holders.csv', 'Holders with contact info'],
     ['securities.csv', 'Securities ledger (every certificate and grant)'],
     ['options.csv', 'Options outstanding with vesting and deadlines'],
-    ['exercises.csv', 'Exercises by date with FMV (inputs for Form 3921 and NSO payroll)'],
+    ['exercises.csv', 'All exercises, including unverified records'],
     ['transactions.csv', 'All ledger transactions'],
     ['audit.csv', 'Audit log'],
     ['ocf.json', 'Open Cap Table Format export (portable to Carta, Cake, Pulley, lawyers)'],
-    ['backup.json', 'Full database backup'],
+    ['backup.json', 'Database backup (document metadata only)'],
   ].map(([f, l]) => html`<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span>${l}</span><a class="btn sm" href="/admin/reports/${f}">${f}</a></div>`)}</div>`, '/admin/reports'));
 
 reports.get('/admin/reports/captable.csv', async (c) => {
@@ -75,14 +77,29 @@ reports.get('/admin/reports/options.csv', async (c) => {
 });
 
 reports.get('/admin/reports/exercises.csv', async (c) => {
-  const rows = await all<any>(c.env.DB, `SELECT t.effective_date, st.name, st.email, st.address, s.label grant_label, s.option_type, s.issue_date grant_date, t.quantity, t.price, t.fmv, r.label certificate FROM transactions t JOIN securities s ON s.id=t.security_id JOIN stakeholders st ON st.id=s.stakeholder_id LEFT JOIN securities r ON r.id=t.resulting_security_id WHERE t.type='exercise' ORDER BY t.effective_date`);
-  const out: any[][] = [['Exercise date', 'Holder', 'Email', 'Address', 'Grant', 'Type', 'Grant date', 'Shares', 'Exercise price per share', 'FMV per share on exercise date', 'Total paid', 'Spread', 'Certificate', 'Tax year']];
-  rows.forEach((r) => out.push([r.effective_date, r.name, r.email, r.address, r.grant_label, r.option_type, r.grant_date, r.quantity, r.price, r.fmv, ((r.price || 0) * r.quantity).toFixed(2), r.fmv != null ? Math.max(0, (r.fmv - (r.price || 0)) * r.quantity).toFixed(2) : '', r.certificate, String(r.effective_date).slice(0, 4)]));
+  const rows = await exercises(c.env.DB);
+  const out: any[][] = [['Exercise date', 'Holder', 'Email', 'Address', 'Grant', 'Type', 'Grant date', 'Shares', 'Exercise price per share', 'FMV per share on exercise date', 'Total paid', 'Spread', 'Certificate', 'Tax year', 'Transaction ID', 'Review needed']];
+  rows.forEach(r => out.push([r.effective_date, r.name, r.email, r.address, r.grant_label, r.option_type, r.grant_date, r.quantity, r.price, r.fmv,
+    r.price == null ? '' : (r.price * r.quantity).toFixed(2),
+    r.fmv != null && r.price != null ? Math.max(0, (r.fmv - r.price) * r.quantity).toFixed(2) : '',
+    r.certificate, dateOk(r.effective_date) ? r.effective_date.slice(0, 4) : '', r.id, issues(r).join(', ')]));
   return send(c, 'exercises.csv', csv(out));
 });
 
+reports.get('/admin/reports/3921.csv', async (c) => {
+  const year = c.req.query('year') || '';
+  if (!/^\d{4}$/.test(year) || year > today().slice(0,4)) return c.text('Choose a valid reporting year.', 400);
+  const { relevant, blocked } = filingRows(await exercises(c.env.DB), year);
+  if (blocked.length) return c.text(`Resolve the following transaction IDs in Readiness first: ${blocked.map(x => x.id).join(', ')}`, 409);
+  if (!relevant.length) return c.text('No ISO exercises for this year.', 404);
+  return send(c, `3921-inputs-${year}.csv`, csv([
+    ['Transaction ID','Holder ID','Employee','Address','Grant','Grant date','Exercise date','Price per share','FMV per share','Shares','Certificate'],
+    ...relevant.map(x => [x.id, x.stakeholder_id, x.name, x.address, x.grant_label, x.grant_date, x.effective_date, x.price, x.fmv, x.quantity, x.certificate]),
+  ]));
+});
+
 reports.get('/admin/reports/transactions.csv', async (c) => {
-  const rows = await all<any>(c.env.DB, `SELECT t.*, s.label FROM transactions t JOIN securities s ON s.id=t.security_id ORDER BY t.effective_date, t.id`);
+  const rows = await all<any>(c.env.DB, `SELECT t.*, s.label FROM ledger t JOIN securities s ON s.id=t.security_id ORDER BY t.effective_date, t.id`);
   const out: any[][] = [['ID', 'Security', 'Type', 'Quantity', 'Price', 'FMV', 'Effective date', 'Resulting security ID', 'Note', 'By', 'Recorded']];
   rows.forEach((r) => out.push([r.id, r.label, r.type, r.quantity, r.price, r.fmv, r.effective_date, r.resulting_security_id, r.note, r.actor, r.created_at]));
   return send(c, 'transactions.csv', csv(out));
@@ -98,6 +115,7 @@ reports.get('/admin/reports/audit.csv', async (c) => {
 /** Simplified Open Cap Table Format (OCF) export: manifest + objects. */
 reports.get('/admin/reports/ocf.json', async (c) => {
   const L = await loadLedger(c.env.DB);
+  if (L.txs.some(t => t.type === 'exercise' && !dateOk(t.effective_date))) return c.text('Resolve missing exercise dates in Readiness before exporting OCF.', 409);
   const v = await all<any>(c.env.DB, 'SELECT * FROM valuations ORDER BY effective_date');
   const company = (await all<any>(c.env.DB, `SELECT value FROM settings WHERE key='company_legal_name'`))[0]?.value || c.env.APP_NAME;
   const objs: any[] = [];

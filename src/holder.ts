@@ -1,6 +1,8 @@
+import { needsAddress } from './exercises';
+import { sha256 } from './auth';
 import { html, raw } from './views';
 import { newApp, page, requireLogin, ip, int, str, type C } from './app';
-import { all, one, run, audit, loadLedger, currentValuation, setting } from './db';
+import { all, one, run, audit, loadLedger, validValuation, setting } from './db';
 import { optionBalance, optionDeadline, shareOutstanding, vestingCurve, buildCapTable, today, daysUntil, fmtInt, fmtUsd, fmtDate, fmtPct, type Security } from './logic';
 import { sendMail, adminEmails } from './mail';
 import { createCheckout } from './stripe';
@@ -30,12 +32,14 @@ holder.get('/me', async (c) => {
   const id = whichHolder(c);
   if (!id) return page(c, 'No equity', html`<h1>No equity on file</h1><p class="muted">We don't have a holder record for ${c.get('session')!.email}. If you hold equity under another email, contact the company.</p>`, '/me');
   const { L, me, mine, cap, row } = await holderData(c, id);
-  const val = await currentValuation(c.env.DB, today());
-  const valExpired = !val || (val.expires_on && val.expires_on < today());
-  const docs = await all(c.env.DB, `SELECT * FROM documents WHERE (owner_type='stakeholder' AND owner_id=?) OR (owner_type='security' AND owner_id IN (SELECT id FROM securities WHERE stakeholder_id=?)) OR (owner_type='exercise' AND owner_id IN (SELECT id FROM exercise_requests WHERE stakeholder_id=?)) ORDER BY uploaded_at DESC`, id, id, id);
+  const val = await validValuation(c.env.DB, today());
+  const valExpired = !val;
+  const docs = await all(c.env.DB, `SELECT * FROM documents WHERE admin_only=0 AND ((owner_type='stakeholder' AND owner_id=?) OR (owner_type='security' AND owner_id IN (SELECT id FROM securities WHERE stakeholder_id=?)) OR (owner_type='exercise' AND owner_id IN (SELECT id FROM exercise_requests WHERE stakeholder_id=?))) ORDER BY uploaded_at DESC`, id, id, id);
   const open = await all(c.env.DB, `SELECT * FROM exercise_requests WHERE stakeholder_id=? AND status IN ('requested','paid') ORDER BY id DESC`, id);
   const shares = mine.filter((s) => s.kind === 'share');
   const options = mine.filter((s) => s.kind === 'option');
+  const promptAddress = needsAddress(me.address) && options.some(g => g.option_type === 'ISO' &&
+    L.txs.some(t => t.type === 'exercise' && t.security_id === g.id));
   const pdocs = await planDocs(c.env.DB, options.map((s) => s.plan_id));
   const asParam = c.get('session')!.isAdmin && c.req.query('as') ? `?as=${id}` : '';
   const paid = c.req.query('paid');
@@ -73,6 +77,7 @@ holder.get('/me', async (c) => {
     ${paid ? html`<div class="banner info">Thanks. Your payment for ${paid} is processing. You'll get an email when your shares are issued.</div>` : ''}
     ${valExpired && options.length ? html`<div class="banner warn">Option exercises are paused until the company records its new 409A valuation.</div>` : ''}
     <h1>${me.name}</h1>
+    ${promptAddress ? html`<div class="banner info">Please <a href="#profile">complete your mailing address</a> for your option exercise records.</div>` : ''}
     <div class="grid">
       <div class="card stat"><div class="label">Shares owned</div><div class="value">${fmtInt(row?.shares ?? 0)}</div></div>
       <div class="card stat"><div class="label">Options outstanding</div><div class="value">${fmtInt(row?.optionsOutstanding ?? 0)}</div></div>
@@ -88,8 +93,8 @@ holder.get('/me', async (c) => {
     ${options.length || pdocs.length ? html`<h2>Plan documents</h2>${planDocsList(pdocs)}` : ''}
     <h2>Your documents</h2>
     ${docs.length ? html`<div class="card">${docs.map((d: any) => html`<div class="row" style="justify-content:space-between;padding:4px 0"><span>${d.kind || 'Document'} · ${d.filename}</span><a href="/doc/${d.id}">Download</a></div>`)}</div>` : html`<p class="muted">No documents yet.</p>`}
-    <h2>Profile</h2>
-    <form class="stack card" method="post" action="/me/profile${asParam}"><label>Email<input name="email" type="email" value="${me.email || ''}" required></label><label>Mailing address<textarea name="address" rows="2">${me.address || ''}</textarea></label><div><button class="btn">Save</button></div></form>`;
+    <h2 id="profile">Profile</h2>
+    <form class="stack card" method="post" action="/me/profile${asParam}"><label>Email<input name="email" type="email" value="${me.email || ''}" required></label><label>Mailing address<textarea autocomplete="street-address" placeholder="Street, city, region, postal code and country" name="address" rows="2">${me.address || ''}</textarea></label><div><button class="btn">Save</button></div></form>`;
   return page(c, 'My equity', body, '/me', false);
 });
 
@@ -101,7 +106,7 @@ holder.post('/me/profile', async (c) => {
   const after = { email: str(f.email).toLowerCase(), address: str(f.address) };
   await run(c.env.DB, 'UPDATE stakeholders SET email=?, address=? WHERE id=?', after.email, after.address, id);
   await audit(c.env.DB, c.get('session')!.email, 'update_profile', 'stakeholder', id, before, after, ip(c));
-  await sendMail(c.env, await adminEmails(c.env), `Holder profile updated: ${after.email}`, `Stakeholder #${id} changed their profile.\nBefore: ${JSON.stringify(before)}\nAfter: ${JSON.stringify(after)}`);
+  await sendMail(c.env, await adminEmails(c.env), `Holder profile updated: ${after.email}`, `Stakeholder #${id} changed their profile. Review the update in SumoShares.\n${c.env.APP_URL}/admin/holders/${id}`);
   return c.redirect('/me' + (c.req.query('as') ? `?as=${id}` : ''));
 });
 
@@ -120,21 +125,23 @@ async function loadOption(c: C, secId: number) {
   const id = whichHolder(c);
   const s = await one<Security>(c.env.DB, 'SELECT * FROM securities WHERE id=? AND kind=\'option\'', secId);
   if (!s || s.stakeholder_id !== id) return null;
-  const txs = await all(c.env.DB, 'SELECT * FROM transactions WHERE security_id=?', secId);
+  const txs = await all(c.env.DB, 'SELECT * FROM ledger WHERE security_id=?', secId);
   const me = await one<any>(c.env.DB, 'SELECT * FROM stakeholders WHERE id=?', id);
   const pending = await one<{ q: number }>(c.env.DB, `SELECT COALESCE(SUM(quantity),0) q FROM exercise_requests WHERE security_id=? AND status IN ('requested','paid')`, secId);
   const b = optionBalance(s, txs as any, today(), me.termination_date);
   return { s, me, b, available: Math.max(0, b.exercisable - (pending?.q ?? 0)), pending: pending?.q ?? 0 };
 }
 
+const exerciseAgreement = (c: C) => setting(c.env.DB, 'exercise_agreement', 'I elect to exercise the options above under the company equity incentive plan and my grant agreement, and I agree to pay the full exercise price.');
+
 holder.get('/me/exercise/:id', async (c) => {
   const r = requireLogin(c); if (r) return r;
   const x = await loadOption(c, int(c.req.param('id')));
   if (!x) return c.notFound();
-  const val = await currentValuation(c.env.DB, today());
+  const val = await validValuation(c.env.DB, today());
   const dl = optionDeadline(x.s);
-  const blocked = !val || (val.expires_on && val.expires_on < today()) ? 'Exercises are paused until the company records its new 409A valuation.' : dl && dl < today() ? 'This grant has expired.' : x.available <= 0 ? 'Nothing available to exercise right now.' : '';
-  const agreement = await setting(c.env.DB, 'exercise_agreement', 'I elect to exercise the options above under the company equity incentive plan and my grant agreement, and I agree to pay the full exercise price.');
+  const blocked = !val ? 'Exercises are paused until the company records its new 409A valuation.' : dl && dl < today() ? 'This grant has expired.' : x.available <= 0 ? 'Nothing available to exercise right now.' : '';
+  const agreement = await exerciseAgreement(c);
   const asParam = c.req.query('as') ? `?as=${c.req.query('as')}` : '';
   const body = html`<p><a href="/me${asParam}">← My equity</a></p><h1>Exercise options · ${x.s.option_type} grant ${x.s.label}</h1>
   ${blocked ? html`<div class="banner warn">${blocked}</div>` : html`
@@ -146,7 +153,8 @@ holder.get('/me/exercise/:id', async (c) => {
       ${x.s.option_type === 'NSO' ? html`<dt>Taxable spread</dt><dd id="spread"></dd>` : ''}<dt><strong>Total due</strong></dt><dd><strong id="total"></strong></dd></dl>
     </div>
     <div style="display:grid;gap:12px;align-content:start">
-      <div class="small" style="border:1px solid var(--line);border-radius:8px;padding:10px;max-height:140px;overflow:auto">${agreement}</div>
+      <div class="small" style="border:1px solid var(--line);border-radius:8px;padding:10px;max-height:140px;overflow:auto;white-space:pre-wrap">${agreement}</div>
+      <input type="hidden" name="agreement_hash" value="${await sha256(agreement)}">
       <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="agree" value="1" required> I agree to the exercise agreement</label>
       <label>Type your full name to sign<input name="signed_name" required placeholder="${x.me.name}"></label>
       <button class="btn primary">Submit exercise request</button>
@@ -171,16 +179,19 @@ holder.post('/me/exercise/:id', async (c) => {
   if (!x) return c.notFound();
   const f = await c.req.parseBody();
   const qty = int(f.quantity);
-  const val = await currentValuation(c.env.DB, today());
+  const val = await validValuation(c.env.DB, today());
   const dl = optionDeadline(x.s);
-  if (!val || (val.expires_on && val.expires_on < today())) return c.text('Exercises are paused until the new 409A is recorded.', 400);
+  if (!val) return c.text('Exercises are paused until the new 409A is recorded.', 400);
   if (dl && dl < today()) return c.text('This grant has expired.', 400);
   if (!(qty >= 1 && qty <= x.available)) return c.text(`Quantity must be between 1 and ${x.available}.`, 400);
   if (f.agree !== '1' || !str(f.signed_name)) return c.text('Please accept the agreement and sign.', 400);
+  if (x.me.id !== c.get('session')!.stakeholderId) return c.text('Only the holder may sign.', 403);
+  const agreement = await exerciseAgreement(c);
+  if (!agreement.trim() || f.agreement_hash !== await sha256(agreement)) return c.text('Agreement changed. Reload and review the updated terms before signing.', 409);
   const ref = await nextReference(c);
   const cost = Math.round(qty * Number(x.s.exercise_price) * 100) / 100;
-  await run(c.env.DB, `INSERT INTO exercise_requests (reference, security_id, stakeholder_id, quantity, exercise_price, fmv, cost, method, status, signed_name, signed_at) VALUES (?,?,?,?,?,?,?,?, 'requested', ?, datetime('now'))`,
-    ref, x.s.id, x.me.id, qty, x.s.exercise_price, val.fmv, cost, 'wire', str(f.signed_name));
+  await run(c.env.DB, `INSERT INTO exercise_requests (reference, security_id, stakeholder_id, quantity, exercise_price, fmv, cost, method, status, signed_name, signed_at, agreement_text) VALUES (?,?,?,?,?,?,?,?, 'requested', ?, datetime('now'), ?)`,
+    ref, x.s.id, x.me.id, qty, x.s.exercise_price, val.fmv, cost, 'wire', str(f.signed_name), agreement);
   const req = await one<any>(c.env.DB, 'SELECT * FROM exercise_requests WHERE reference=?', ref);
   await audit(c.env.DB, c.get('session')!.email, 'exercise_requested', 'exercise_request', req.id, null, req, ip(c));
   const wire = await setting(c.env.DB, 'wire_instructions', '(wire instructions not set)');
@@ -215,6 +226,7 @@ holder.get('/me/requests/:ref', async (c) => {
   ${e.status === 'canceled' ? html`<div class="banner bad">This request was canceled.</div>` : html`<div class="steps">${['Requested', 'Paid', 'Shares issued'].map((l, i) => html`<span class="${i <= at ? 'on' : ''}">${l}</span>`)}</div>`}
   <div class="card"><dl class="kv"><dt>Grant</dt><dd>${e.option_type} ${e.label}</dd><dt>Options</dt><dd>${fmtInt(e.quantity)} at ${fmtUsd(e.exercise_price)}</dd><dt>Total due</dt><dd><strong>${fmtUsd(e.cost)}</strong></dd><dt>FMV at request</dt><dd>${fmtUsd(e.fmv)}</dd><dt>Signed</dt><dd>${e.signed_name}, ${fmtDate(e.signed_at)}</dd><dt>Status</dt><dd>${statusPill(e.status)}</dd>
   ${e.certificate_security_id ? html`<dt>Certificate</dt><dd><a href="/certificate/${e.certificate_security_id}">View certificate</a></dd>` : ''}</dl></div>
+  ${e.agreement_text ? html`<details class="card"><summary>Signed exercise agreement · ${e.signed_at} UTC</summary><p style="white-space:pre-wrap">${e.agreement_text}</p></details>` : html`<p class="muted">No signed text was saved for this earlier request.</p>`}
   ${e.status === 'requested' ? html`<h2>Pay by wire</h2><p>Include reference <strong>${e.reference}</strong> in the wire memo so we can match it.</p><pre class="wire">${wire}</pre>
     ${c.env.STRIPE_SECRET_KEY ? html`<form method="post" action="/me/requests/${e.reference}/pay" class="noprint"><button class="btn">Pay online instead (optional)</button> <span class="small muted">Bank account (ACH) or card through Stripe</span></form>` : ''}` : ''}`;
   return page(c, e.reference, body, '/me/requests', false);
@@ -235,7 +247,7 @@ holder.get('/doc/:id', async (c) => {
   const r = requireLogin(c); if (r) return r;
   const s = c.get('session')!;
   const d = await one<any>(c.env.DB, 'SELECT * FROM documents WHERE id=?', int(c.req.param('id')));
-  if (!d) return c.notFound();
+  if (!d || (!s.isAdmin && d.admin_only)) return c.notFound();
   // Holders can open their own docs and the company's plan documents; never other holders' docs or 409A reports.
   if (!s.isAdmin && isPlanDoc(d) && d.owner_type === 'plan') {
     // Plan-level docs: only holders with a grant under that plan.
@@ -248,7 +260,7 @@ holder.get('/doc/:id', async (c) => {
   }
   const obj = await c.env.DOCS.get(d.r2_key);
   if (!obj) return c.text('File missing from storage', 404);
-  return new Response(obj.body, { headers: { 'Content-Type': d.content_type || 'application/octet-stream', 'Content-Disposition': `attachment; filename="${d.filename.replace(/"/g, '')}"` } });
+  return new Response(obj.body, { headers: { 'Cache-Control': 'private, no-store', 'Content-Type': d.content_type || 'application/octet-stream', 'Content-Disposition': `attachment; filename="${d.filename.replace(/[^a-zA-Z0-9_. -]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(d.filename)}` } });
 });
 
 holder.get('/certificate/:id', async (c) => {
